@@ -28,6 +28,7 @@ jobs:
         run: |
           python -m unittest discover -s tests -p test_parse_dag.py
           python -m unittest discover -s tests -p test_target_bundle.py
+          python -m unittest discover -s tests -p test_cutover.py
         env:
           AIRFLOW_HOME: ${{ runner.temp }}/airflow-parse
           AIRFLOW__CORE__LOAD_EXAMPLES: 'False'

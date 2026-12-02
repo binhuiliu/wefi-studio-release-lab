@@ -39,6 +39,30 @@ To prepare a rollback, select the historical approved Tag and repeat target
 preflight against the current Helm values. The prior source and catalog
 ConfigMap names are reproduced when the environment inputs are identical.
 The new activation gets a new generation while retaining all earlier
-immutable publications. Preparing a plan does not change the target. The
-target operator drains the affected jobs and checks the rendered Helm diff
-before applying the publication and the next generation.
+immutable publications.
+
+Use `release/cutover.py` from the lab checkout for both promotion and rollback.
+It pins the GKE context, cluster identity, Studio project and execution
+namespace. `--inspect` reads Airflow runs, tasks, schedules and the live
+execution generation. A publication without `--apply` checks the approved
+Tag and reproduces the live Helm manifest before validating the candidate
+render and server-side ConfigMap dry run. The renderer retains the live DP
+Server image and Native Worker service bindings. Changes outside the intended
+publication fields stop the operation.
+
+Run `python release/cutover.py uat --help` for the required inputs. Preview the
+release first. When the target has no direct manual runs being submitted,
+repeat with `--apply --journal <new-local-file>`. Studio holds new native
+dispatches while earlier dispatches reconcile. Airflow checks active runs,
+active task instances and schedules due during the cutover window. The tool
+installs the immutable ConfigMaps, checks the live Helm manifest, and verifies
+the mounted catalog and source bytes in both Scheduler and Worker. Studio
+resumes after those checks and the read-only mock connectivity checks pass.
+Activate and manually trigger the first PROD rehearsal separately.
+
+If Helm or post-upgrade verification fails, retain the local journal and
+keep new dispatches paused. Reconcile the exact Helm revision and the
+Scheduler and Worker mounts before resuming through the Studio cutover API
+with the operation UUID from the journal and the original operator account.
+For an intentional rollback, use the older approved Tag and manifest with
+the current environment configuration.
