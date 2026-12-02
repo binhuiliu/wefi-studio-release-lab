@@ -7,11 +7,13 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import Mock, call
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
 from manifest import canonical, digest, manifest
 from target_bundle import build_bundle
+from studio_target import prepare
 
 
 class TargetBundleTests(TestCase):
@@ -86,6 +88,21 @@ class TargetBundleTests(TestCase):
             self.assertEqual(uat["release"][key], prod["release"][key])
         self.assertNotEqual(uat["release"]["configuration_sha256"], prod["release"]["configuration_sha256"])
         self.assertEqual(prod["namespace"], "studio-release-lab-prod")
+
+    def test_studio_client_reads_live_prod_approval_before_emitting_a_plan(self):
+        expected, config, verified, approved = self.fixture("prod", "release-second")
+        client = Mock()
+        client.call.side_effect = [{"uat": "20", "prod": "21"}, verified, approved]
+        result = prepare(client, "prod", "release-second", expected, config, self.policies, self.values)
+        reference = {key: verified[key] for key in ("tag", "commit", "manifest_sha256")}
+        self.assertEqual(client.call.call_args_list, [
+            call("targets"), call("preflight/prod", reference), call("promotion-check/prod", reference),
+        ])
+        self.assertEqual(result["release"]["tag"], "release-second")
+
+        client.call.side_effect = [{"uat": "20", "prod": "21"}, verified, ValueError("Approval unavailable")]
+        with self.assertRaisesRegex(ValueError, "Approval unavailable"):
+            prepare(client, "prod", "release-second", expected, config, self.policies, self.values)
 
     def test_moved_tag_and_unmerged_git_commit_are_rejected(self):
         expected, config, verified, _ = self.fixture("uat", "release-first")
