@@ -1,0 +1,6 @@
+{
+  "name": "wefi-studio-release-lab",
+  "assets": {"airflow": ["airflow/dags/native_fineract_batch_v1.py"]},
+  "environment_order": ["dev", "uat", "prod"],
+  "runtime": "apache-airflow==2.10.5"
+}
