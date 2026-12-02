@@ -2,9 +2,11 @@
 
 import json
 import os
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from hmac import compare_digest
 from threading import Lock
+from time import sleep
 from uuid import UUID
 
 
@@ -28,13 +30,20 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def do_GET(self):
         identifier = self.operation()
         if identifier:
             with self.server.lock:
                 receipt = self.server.operations.get(identifier)
+                if identifier in self.server.hidden_receipts:
+                    self.server.hidden_receipts.remove(identifier)
+                    self.server.reads_hidden += 1
+                    receipt = None
             self.reply(200 if receipt else 404, receipt or {})
 
     def do_POST(self):
@@ -54,6 +63,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(400, {})
             return
         with self.server.lock:
+            self.server.post_attempts[payload["step"]] += 1
             receipt = self.server.operations.get(identifier)
             if receipt:
                 code = 409 if any(receipt[key] != value for key, value in payload.items()) else 200
@@ -62,14 +72,21 @@ class Handler(BaseHTTPRequestHandler):
                 receipt = {"id": identifier, "status": status, **payload}
                 self.server.operations[identifier] = receipt
                 self.server.started.append(payload["step"])
+                if self.server.hide_first_lookup_step == payload["step"]:
+                    self.server.hidden_receipts.add(identifier)
+                if self.server.delayed_reply_step == payload["step"]:
+                    self.server.delayed_replies += 1
                 code = 201
         if code == 201 and self.server.drop_receipt_step == payload["step"]:
             self.close_connection = True
             return
+        if code == 201 and self.server.delayed_reply_step == payload["step"]:
+            sleep(12)
         self.reply(code, receipt)
 
 
-def server(address, token, *, fail_step=None, drop_receipt_step=None):
+def server(address, token, *, fail_step=None, drop_receipt_step=None, delayed_reply_step=None,
+           hide_first_lookup_step=None):
     if not token:
         raise ValueError("Missing lab token")
     http = ThreadingHTTPServer(address, Handler)
@@ -79,6 +96,12 @@ def server(address, token, *, fail_step=None, drop_receipt_step=None):
     http.lock = Lock()
     http.fail_step = fail_step
     http.drop_receipt_step = drop_receipt_step
+    http.delayed_reply_step = delayed_reply_step
+    http.hide_first_lookup_step = hide_first_lookup_step
+    http.hidden_receipts = set()
+    http.post_attempts = Counter()
+    http.delayed_replies = 0
+    http.reads_hidden = 0
     return http
 
 
