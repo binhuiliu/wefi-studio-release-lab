@@ -25,7 +25,9 @@ jobs:
       - run: python -m pip install --require-hashes -r requirements.lock
       - name: Check Airflow task graph
         if: matrix.case == 'success'
-        run: python -m unittest discover -s tests -p test_parse_dag.py
+        run: |
+          python -m unittest discover -s tests -p test_parse_dag.py
+          python -m unittest discover -s tests -p test_target_bundle.py
         env:
           AIRFLOW_HOME: ${{ runner.temp }}/airflow-parse
           AIRFLOW__CORE__LOAD_EXAMPLES: 'False'

@@ -1,0 +1,143 @@
+"""Prepare an immutable Airflow target publication from verified release receipts."""
+
+import argparse
+import ast
+import json
+from pathlib import Path
+import re
+import subprocess
+from uuid import UUID
+
+from manifest import canonical, digest, git, preflight
+
+DIGEST = re.compile(r"[a-f0-9]{64}")
+DAG_ID = re.compile(r"native\.[A-Za-z0-9_.-]{1,200}")
+SOURCE_PATH = re.compile(r"airflow/dags/([A-Za-z0-9_-]+\.py)")
+ROLE = re.compile(r"Native_[A-Za-z0-9_-]+")
+POOL = re.compile(r"native_[A-Za-z0-9_-]+")
+
+
+def receipt_id(value):
+    try:
+        return str(UUID(value)) == value
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
+def read_snapshot(stage, tag, manifest_path, config_path, verified, promotion=None):
+    snapshot = preflight(tag, manifest_path, config_path)
+    if stage not in {"uat", "prod"} or snapshot["environment"] != stage:
+        raise ValueError("Target configuration does not match the requested stage")
+    if not receipt_id(verified.get("id")) or verified.get("stage") != stage:
+        raise ValueError("A Studio preflight receipt for this stage is required")
+    for field in ("tag", "commit", "manifest_sha256"):
+        if snapshot[field] != verified.get(field):
+            raise ValueError("Studio preflight did not verify this exact release")
+    by_tag = json.loads(manifest_path.read_bytes())
+    dependency = by_tag["files"].get("requirements.lock")
+    if not DIGEST.fullmatch(dependency or "") or dependency != verified.get("dependency_sha256"):
+        raise ValueError("Studio preflight did not verify the dependency lock")
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", verified.get("env_id") or ""):
+        raise ValueError("A positive Studio environment ID is required")
+    if subprocess.run(["git", "merge-base", "--is-ancestor", snapshot["commit"], "refs/remotes/origin/main"],
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode:
+        raise ValueError("Release commit is outside the fetched integration branch")
+    if stage == "prod":
+        if not promotion or not receipt_id(promotion.get("approval_id")):
+            raise ValueError("A Studio PROD promotion check is required")
+        expected = {"prod_source_id": verified["id"], "env_id": verified["env_id"],
+                    "dependency_sha256": dependency,
+                    **{key: snapshot[key] for key in ("tag", "commit", "manifest_sha256")}}
+        if any(promotion.get(key) != value for key, value in expected.items()):
+            raise ValueError("PROD promotion approval does not match this target snapshot")
+    return snapshot, by_tag["files"]
+
+
+def read_dag(source, path, expected_id):
+    if len(source) > 65536 or not DAG_ID.fullmatch(expected_id):
+        raise ValueError(f"Invalid native DAG metadata for {path}")
+    tree = ast.parse(source, filename=path)
+    declared = [node.value.value for node in ast.walk(tree)
+                if isinstance(node, ast.keyword) and node.arg == "dag_id" and isinstance(node.value, ast.Constant)]
+    if declared != [expected_id]:
+        raise ValueError(f"Source does not declare the verified DAG ID for {path}")
+    return source.decode("utf-8")
+
+
+def build_bundle(stage, tag, manifest_path, config_path, verified, policies, current_values, promotion=None):
+    snapshot, files = read_snapshot(stage, tag, manifest_path, config_path, verified, promotion)
+    namespace = f"studio-release-lab-{stage}"
+    existing = current_values.get("orchestration") or {}
+    if not existing.get("enabled") or not existing.get("settingsSecret") or not existing.get("nativeClientSecret"):
+        raise ValueError("Prepare the isolated target's native execution runtime first")
+    generation = current_values.get("generation")
+    if type(generation) is not int or not 1 <= generation < 999999999:
+        raise ValueError("Expected the active execution generation")
+
+    dags = verified.get("dags")
+    dag_digests = verified.get("dag_source_sha256")
+    if (not isinstance(dags, dict) or not dags or not isinstance(dag_digests, dict)
+            or set(dags.values()) != set(dag_digests) or set(dags.values()) != set(policies)):
+        raise ValueError("Target execution policy must cover exactly the verified DAGs")
+
+    release = {
+        "tag": snapshot["tag"], "commit": snapshot["commit"],
+        "manifest_sha256": snapshot["manifest_sha256"], "configuration_sha256": snapshot["configuration_sha256"],
+        "dependency_sha256": verified["dependency_sha256"],
+    }
+    sources, catalog = {}, {}
+    for path, dag_id in sorted(dags.items()):
+        match = SOURCE_PATH.fullmatch(path)
+        if not match or match[1] in sources:
+            raise ValueError("Each native DAG must use a distinct Python file under airflow/dags")
+        filename = match[1]
+        source = git("show", f"{snapshot['commit']}:{path}")
+        if digest(source) != files.get(path) or digest(source) != dag_digests.get(dag_id):
+            raise ValueError(f"Source digest changed for {path}")
+        sources[filename] = read_dag(source, path, dag_id)
+        policy = policies[dag_id]
+        if (set(policy) != {"project_id", "role", "pool"}
+                or type(policy["project_id"]) is not int or policy["project_id"] <= 0
+                or not isinstance(policy["role"], str) or not ROLE.fullmatch(policy["role"])
+                or not isinstance(policy["pool"], str) or not POOL.fullmatch(policy["pool"])):
+            raise ValueError(f"Invalid environment-local execution policy for {dag_id}")
+        catalog[dag_id] = {**policy, "filename": filename, "sha256": digest(source), "release": release}
+
+    catalog_data = canonical(catalog).decode()
+    if len(catalog_data.encode()) + sum(len(value.encode()) for value in sources.values()) > 900000:
+        raise ValueError("Candidate exceeds the immutable ConfigMap bundle size")
+    prefix = "release-" + digest(catalog_data.encode())[:24]
+
+    def config(suffix, data):
+        return {"apiVersion": "v1", "kind": "ConfigMap", "immutable": True,
+                "metadata": {"name": f"{prefix}-{suffix}", "namespace": namespace,
+                             "labels": {"studio.datastrato.com/environment-id": verified["env_id"]}},
+                "data": data}
+
+    values = {"generation": generation + 1,
+              "orchestration": {**existing, "catalogConfigMap": f"{prefix}-catalog",
+                                "dagsConfigMap": f"{prefix}-dags", "dagFiles": sorted(sources)}}
+    return {
+        "namespace": namespace, "release": release, "previous_catalog": existing.get("catalogConfigMap"),
+        "configmaps": {"apiVersion": "v1", "kind": "List",
+                       "items": [config("catalog", {"catalog.json": catalog_data}), config("dags", sources)]},
+        "values_overrides": values,
+    }
+
+
+if __name__ == "__main__":
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("stage", choices=("uat", "prod"))
+    cli.add_argument("tag")
+    cli.add_argument("--manifest", required=True, type=Path)
+    cli.add_argument("--configuration", required=True, type=Path)
+    cli.add_argument("--studio-preflight", required=True, type=Path)
+    cli.add_argument("--policies", required=True, type=Path)
+    cli.add_argument("--current-values", required=True, type=Path)
+    cli.add_argument("--promotion", type=Path)
+    args = cli.parse_args()
+    def data(path):
+        return json.loads(path.read_bytes())
+    print(canonical(build_bundle(args.stage, args.tag, args.manifest, args.configuration,
+                                 data(args.studio_preflight), data(args.policies), data(args.current_values),
+                                 data(args.promotion) if args.promotion else None)).decode(), end="")

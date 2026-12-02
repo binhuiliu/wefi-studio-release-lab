@@ -25,3 +25,20 @@ services. The timeout case delays the POST response past the client's read
 deadline after persisting the operation. The manual retry case temporarily
 hides an accepted receipt, then reruns the failed task instance with the same
 Airflow run ID. The harness asserts the number of POSTs for every step.
+
+For a reviewed release, `release/studio_target.py` fetches the stage's
+preflight result from Studio and checks the exact PROD promotion approval
+before preparing a target plan. It exports immutable DAG and catalog
+ConfigMaps plus the Helm generation and orchestration overrides. The full
+release manifest must come from the approved Tag and the commit must be
+reachable from the fetched `origin/main`. Supply only environment-local
+policy, configuration and current Helm values. Keep the Studio session in
+a protected file and point the client at the authenticated Studio API.
+
+To prepare a rollback, select the historical approved Tag and repeat target
+preflight against the current Helm values. The prior source and catalog
+ConfigMap names are reproduced when the environment inputs are identical.
+The new activation gets a new generation while retaining all earlier
+immutable publications. Preparing a plan does not change the target. The
+target operator drains the affected jobs and checks the rendered Helm diff
+before applying the publication and the next generation.
