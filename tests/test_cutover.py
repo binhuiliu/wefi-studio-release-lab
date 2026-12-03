@@ -126,3 +126,29 @@ class CutoverTests(TestCase):
         publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
         self.assertEqual(attempts, [attempts[0], attempts[0]])
         self.assertEqual(self.states()[-1], "open")
+
+    def test_transient_drain_probe_failure_reuses_the_existing_managed_hold(self):
+        migration = {"id": "create_customer", "definition_sha256": "c" * 64}
+        self.plan["resource_binding"] = {"id": "plan", "revision": "config", "migrations": [migration]}
+        active = self.target.airflow_state.return_value
+        self.target.airflow_state.side_effect = ValueError("Worker temporarily unavailable")
+        receipts = []
+        def respond(path, data, **_):
+            action = path.rsplit("/", 1)[-1]
+            if action == "migrate":
+                receipts.append(data["operation"])
+                return {**data, "migrations": [{**migration, "state": "applied"}]}
+            return {**data, "state": "open" if action == "resume" else "held",
+                    "pending_dispatches": 0, "migrations_verified": bool(receipts)}
+        self.studio.call.side_effect = respond
+        with self.assertRaisesRegex(ValueError, "Worker temporarily unavailable"):
+            publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
+        held = json.loads(self.journal.read_text().splitlines()[-1])
+        self.assertEqual(held["state"], "held")
+        self.target.airflow_state.side_effect = None
+        self.target.airflow_state.return_value = active
+        self.target.manifest.side_effect = ["baseline", "baseline", "candidate"]
+        self.target.render.side_effect = ["baseline", "candidate"]
+        result = publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
+        self.assertEqual(result["operation"], held["operation"])
+        self.assertEqual(receipts, [held["operation"]])

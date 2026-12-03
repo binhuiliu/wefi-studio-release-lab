@@ -350,7 +350,7 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         previous = None
         if apply and journal.exists():
             previous = json.loads(journal.read_text().splitlines()[-1])
-            if previous.get("state") not in {"migrating", "migration-verified"} or not release_request_id:
+            if previous.get("state") not in {"held", "migrating", "migration-verified"} or not release_request_id:
                 raise ValueError("Reconcile the existing release journal before retrying")
         operation = previous["operation"] if previous else str(uuid4())
         workflow = {"workflow": (release_request_id, operation)} if release_request_id else {}
