@@ -410,7 +410,7 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
             if action == "hold" and resource_binding:
                 body["resource_plan_id"] = resource_binding["id"]
             if release_request_id:
-                path = f"requests/{release_request_id}/targets/{STAGES[target.stage]}/{action}"
+                path = f"requests/{release_request_id}/targets/{target.environment_id}/{action}"
                 response = studio.call(path, body, release_flow=True)
             else:
                 response = studio.call(f"cutover/{target.stage}/{action}", body)
@@ -439,7 +439,7 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
                     or busy(target.airflow_state()) or gate("hold")["pending_dispatches"]):
                 raise ValueError("Target changed during cutover preflight")
             if migrations:
-                path = f"requests/{release_request_id}/targets/{STAGES[target.stage]}/migrate"
+                path = f"requests/{release_request_id}/targets/{target.environment_id}/migrate"
                 checkpoint("migrating")
                 response = studio.call(path, {"operation": operation}, release_flow=True)
                 returned = response["migrations"]
