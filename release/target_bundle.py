@@ -64,8 +64,34 @@ def read_dag(source, path, expected_id):
     return source.decode("utf-8")
 
 
-def build_bundle(stage, tag, manifest_path, config_path, verified, policies, current_values, promotion=None):
+def prepare_resource_binding(stage, snapshot, verified, files, plan):
+    if "studio/release-resources.json" not in files:
+        if plan is not None:
+            raise ValueError("An undeclared release cannot use a resource plan")
+        return None
+    if not plan or not all(receipt_id(plan.get(key)) for key in ("id", "config_revision")):
+        raise ValueError("A verified Studio resource plan is required")
+    expected = {"stage": stage, "env_id": verified["env_id"],
+                **{key: snapshot[key] for key in ("tag", "commit", "manifest_sha256")}}
+    if any(plan.get(key) != value for key, value in expected.items()) or not DIGEST.fullmatch(plan.get("config_sha256", "")):
+        raise ValueError("Resource plan does not match this target and immutable Tag")
+    resources = plan["resources"]
+    service = resources["services"].get("fineract_api")
+    if (not service or set(resources["services"]) != {"fineract_api"} or service.get("credential")
+            or any(resources.get(key) for key in (
+                "connections", "read_tables", "write_tables", "dbt_profiles", "secrets", "variables", "execution_identity",
+            ))):
+        raise ValueError("The rehearsal target only supports the Fineract mock binding")
+    endpoint = f"http://release-lab-fineract.studio-release-lab-{stage}.svc.cluster.local:8080"
+    if service["url"].rstrip("/") != endpoint:
+        raise ValueError("The rehearsal credential may only be sent to this environment's mock service")
+    return {"id": plan["id"], "revision": plan["config_revision"], "sha256": plan["config_sha256"],
+            "url": service["url"]}
+
+
+def build_bundle(stage, tag, manifest_path, config_path, verified, policies, current_values, promotion=None, resource_plan=None):
     snapshot, files = read_snapshot(stage, tag, manifest_path, config_path, verified, promotion)
+    binding = prepare_resource_binding(stage, snapshot, verified, files, resource_plan)
     namespace = f"studio-release-lab-{stage}"
     existing = current_values.get("orchestration") or {}
     if not existing.get("enabled") or not existing.get("settingsSecret") or not existing.get("nativeClientSecret"):
@@ -85,6 +111,11 @@ def build_bundle(stage, tag, manifest_path, config_path, verified, policies, cur
         "manifest_sha256": snapshot["manifest_sha256"], "configuration_sha256": snapshot["configuration_sha256"],
         "dependency_sha256": verified["dependency_sha256"],
     }
+    if binding:
+        release["configuration_sha256"] = digest(canonical({
+            "local_configuration": release["configuration_sha256"],
+            "studio_revision": binding["revision"], "studio_configuration": binding["sha256"],
+        }))
     sources, catalog = {}, {}
     for path, dag_id in sorted(dags.items()):
         match = SOURCE_PATH.fullmatch(path)
@@ -117,10 +148,15 @@ def build_bundle(stage, tag, manifest_path, config_path, verified, policies, cur
     values = {"generation": generation + 1,
               "orchestration": {**existing, "catalogConfigMap": f"{prefix}-catalog",
                                 "dagsConfigMap": f"{prefix}-dags", "dagFiles": sorted(sources)}}
+    configmaps = [config("catalog", {"catalog.json": catalog_data}), config("dags", sources)]
+    if binding:
+        configmaps.append(config("resources", {"LAB_FINERACT_URL": binding["url"]}))
+        binding["configmap"] = configmaps[-1]["metadata"]["name"]
     return {
-        "namespace": namespace, "release": release, "previous_catalog": existing.get("catalogConfigMap"),
+        "namespace": namespace, "release": release,
+        "resource_binding": binding, "previous_catalog": existing.get("catalogConfigMap"),
         "configmaps": {"apiVersion": "v1", "kind": "List",
-                       "items": [config("catalog", {"catalog.json": catalog_data}), config("dags", sources)]},
+                       "items": configmaps},
         "values_overrides": values,
     }
 
@@ -135,9 +171,11 @@ if __name__ == "__main__":
     cli.add_argument("--policies", required=True, type=Path)
     cli.add_argument("--current-values", required=True, type=Path)
     cli.add_argument("--promotion", type=Path)
+    cli.add_argument("--resource-plan", type=Path)
     args = cli.parse_args()
     def data(path):
         return json.loads(path.read_bytes())
     print(canonical(build_bundle(args.stage, args.tag, args.manifest, args.configuration,
                                  data(args.studio_preflight), data(args.policies), data(args.current_values),
-                                 data(args.promotion) if args.promotion else None)).decode(), end="")
+                                 data(args.promotion) if args.promotion else None,
+                                 data(args.resource_plan) if args.resource_plan else None)).decode(), end="")

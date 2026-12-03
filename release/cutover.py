@@ -73,8 +73,9 @@ for service in ("fineract", "dfbm"):
     endpoint = os.environ.get(f"LAB_{service.upper()}_URL")
     token = os.environ.get(f"LAB_{service.upper()}_TOKEN")
     authorized = False
-    if endpoint == f"http://release-lab-{service}:8080" and token:
-        request = Request(f"{endpoint}/operations/{uuid4()}", headers={"Authorization": f"Bearer {token}"})
+    expanded = f"http://release-lab-{service}." + os.environ["STUDIO_MOCK_BINDING_NAMESPACE"] + ".svc.cluster.local:8080"
+    if endpoint and endpoint.rstrip("/") in {f"http://release-lab-{service}:8080", expanded} and token:
+        request = Request(endpoint.rstrip("/") + f"/operations/{uuid4()}", headers={"Authorization": f"Bearer {token}"})
         try:
             with opener.open(request, timeout=5):
                 pass
@@ -98,7 +99,21 @@ def objects(manifest):
     return result
 
 
-def retain_overlays(active_manifest, rendered_manifest):
+RESOURCE_ENVIRONMENT = "LAB_FINERACT_URL"
+
+
+def resource_env(binding):
+    return {"name": RESOURCE_ENVIRONMENT, "valueFrom": {
+        "configMapKeyRef": {"name": binding["configmap"], "key": RESOURCE_ENVIRONMENT},
+    }}
+
+
+def native_worker(manifest):
+    spec = manifest[("StatefulSet", "studio-execution-native-worker")]["spec"]["template"]["spec"]
+    return next(container for container in spec["containers"] if container["name"] == "worker")
+
+
+def retain_overlays(active_manifest, rendered_manifest, resource_overlay=None):
     active = objects(active_manifest)
     rendered = objects(rendered_manifest)
     for workload, name, field in (("studio-execution", "dp-server", "image"),
@@ -110,6 +125,13 @@ def retain_overlays(active_manifest, rendered_manifest):
         after = get_container(rendered)
         if field in before:
             after[field] = before[field]
+    worker = native_worker(rendered)
+    active_worker = native_worker(active)
+    if resource_overlay is None:
+        retained = [env for env in active_worker.get("env", []) if env["name"] == RESOURCE_ENVIRONMENT]
+    else:
+        retained = [resource_env(resource_overlay["binding"])] if resource_overlay["binding"] else []
+    worker["env"] = [env for env in worker.get("env", []) if env["name"] != RESOURCE_ENVIRONMENT] + retained
     return yaml.safe_dump_all(rendered.values())
 
 
@@ -210,6 +232,14 @@ def expected_changes(previous, candidate, current_values, plan):
                 if [m for m in old_mounts if not source_mount(m)] != [m for m in mounts if not source_mount(m)]:
                     raise ValueError("Chart changes unrelated mounts")
                 container["volumeMounts"] = old_mounts
+    previous_worker = native_worker(old)
+    candidate_worker = native_worker(new)
+    expected_resource_env = [resource_env(plan["resource_binding"])] if plan.get("resource_binding") else []
+    candidate_resource_env = [env for env in candidate_worker["env"] if env["name"] == RESOURCE_ENVIRONMENT]
+    if candidate_resource_env != expected_resource_env:
+        raise ValueError("Target chart did not apply the approved resource binding")
+    candidate_worker["env"] = [env for env in candidate_worker["env"] if env["name"] != RESOURCE_ENVIRONMENT]
+    previous_worker["env"] = [env for env in previous_worker["env"] if env["name"] != RESOURCE_ENVIRONMENT]
     if old != new:
         raise ValueError(f"Chart changes fields outside this publication: {[key for key in old if old[key] != new[key]]}")
 
@@ -222,14 +252,19 @@ class GkeTarget:
         self.helm = [str(helm), "--kubeconfig", str(kubeconfig), "--kube-context", CONTEXT, "-n", self.namespace]
         self.chart = str(chart)
         self.renderer = ["--post-renderer", str(post_renderer)] if post_renderer else []
+        self.resource_overlay = None
 
     def retain_current_overlays(self, manifest, directory):
         if self.renderer:
             return
         source = directory / "active.yaml"
         source.write_text(manifest)
+        self.resource_overlay = directory / "resource-overlay.json"
+        self.resource_overlay.write_text("null")
         script = directory / "keep-overlays"
-        command = shlex.join((sys.executable, str(Path(__file__).resolve()), "--retain-overlays", str(source)))
+        command = shlex.join((
+            sys.executable, str(Path(__file__).resolve()), "--retain-overlays", str(source), str(self.resource_overlay),
+        ))
         script.write_text(f"#!/bin/sh\nexec {command}\n")
         script.chmod(0o700)
         self.renderer = ["--post-renderer", str(script)]
@@ -266,7 +301,8 @@ class GkeTarget:
         return self.worker_python(AIRFLOW_STATE)
 
     def verify_bindings(self):
-        if self.worker_python(MOCK_BINDINGS) != {"fineract": True, "dfbm": True}:
+        check = "import os\nos.environ['STUDIO_MOCK_BINDING_NAMESPACE'] = " + repr(self.namespace) + "\n" + MOCK_BINDINGS
+        if self.worker_python(check) != {"fineract": True, "dfbm": True}:
             raise ValueError("Native Worker cannot read both environment-local mock services")
 
     def render(self, values_file):
@@ -284,7 +320,7 @@ class GkeTarget:
     def verify(self, plan):
         for workload in WORKLOADS:
             self.run(self.kube, "rollout", "status", workload, "-n", self.namespace, "--timeout=120s", timeout=125)
-        catalog, dags = (item["data"] for item in plan["configmaps"]["items"])
+        catalog, dags = (item["data"] for item in plan["configmaps"]["items"][:2])
         expected = {"catalog": digest(catalog["catalog.json"].encode()),
                     "dags": {name: digest(source.encode()) for name, source in dags.items()}}
         if not mounted_matches(self.worker_python(MOUNTED_DIGESTS, scheduler=True), expected):
@@ -292,6 +328,11 @@ class GkeTarget:
         if not mounted_matches(self.worker_python(MOUNTED_DIGESTS), expected):
             raise ValueError("Worker files do not match the approved Tag")
         self.verify_bindings()
+        binding = plan.get("resource_binding")
+        if binding:
+            actual = self.worker_python("import json, os; print(json.dumps(os.environ.get('LAB_FINERACT_URL')))")
+            if actual != binding["url"]:
+                raise ValueError("Native Worker does not use the verified Studio service binding")
 
 
 def publish(target, studio, inputs, journal, *, apply, timeout):
@@ -313,6 +354,11 @@ def publish(target, studio, inputs, journal, *, apply, timeout):
             raise ValueError("Studio returned a different environment binding")
         updated_values = {**values, **plan["values_overrides"]}
         proposed.write_bytes(canonical(updated_values))
+        resource_binding = plan.get("resource_binding")
+        if resource_binding and not target.resource_overlay:
+            raise ValueError("Resource binding requires the managed rehearsal post-renderer")
+        if target.resource_overlay:
+            target.resource_overlay.write_bytes(canonical({"binding": resource_binding}))
         candidate = target.render(proposed)
         expected_changes(active_manifest, candidate, values, plan)
         target.apply_maps(plan, dry_run=True)
@@ -323,6 +369,9 @@ def publish(target, studio, inputs, journal, *, apply, timeout):
         operation = str(uuid4())
         receipt = {"stage": target.stage, "operation": operation, "release": plan["release"],
                    "state": "acquiring"}
+        if resource_binding:
+            receipt["resource_plan_id"] = resource_binding["id"]
+            receipt["resource_config_revision"] = resource_binding["revision"]
         journal.touch(mode=0o600, exist_ok=False)
         def checkpoint(state):
             receipt["state"] = state
@@ -332,7 +381,10 @@ def publish(target, studio, inputs, journal, *, apply, timeout):
                 os.fsync(output.fileno())
 
         def gate(action):
-            response = studio.call(f"cutover/{target.stage}/{action}", {"operation": operation})
+            body = {"operation": operation}
+            if action == "hold" and resource_binding:
+                body["resource_plan_id"] = resource_binding["id"]
+            response = studio.call(f"cutover/{target.stage}/{action}", body)
             if response["operation"] != operation or response["state"] != ("held" if action == "hold" else "open"):
                 raise ValueError("Unexpected Studio cutover operation state")
             return response
@@ -419,7 +471,9 @@ def main():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--retain-overlays":
-        sys.stdout.write(retain_overlays(Path(sys.argv[2]).read_text(), sys.stdin.read()))
+    if len(sys.argv) == 4 and sys.argv[1] == "--retain-overlays":
+        sys.stdout.write(retain_overlays(
+            Path(sys.argv[2]).read_text(), sys.stdin.read(), json.loads(Path(sys.argv[3]).read_bytes()),
+        ))
     else:
         main()

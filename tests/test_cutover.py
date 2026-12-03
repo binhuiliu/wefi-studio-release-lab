@@ -60,6 +60,15 @@ class CutoverTests(TestCase):
         self.target.verify.assert_called_once_with(self.plan)
         self.assertEqual(self.studio.call.call_args.args, ("cutover/uat/resume", {"operation": result["operation"]}))
 
+    def test_hold_pins_the_resource_plan_until_activation_is_verified(self):
+        binding = {"id": "resource-plan-id", "revision": "resource-revision"}
+        self.plan["resource_binding"] = binding
+        result = publish(self.target, self.studio, (), self.journal, apply=True, timeout=0)
+        holds = [call.args[1] for call in self.studio.call.call_args_list if call.args[0].endswith("/hold")]
+        self.assertTrue(holds)
+        self.assertTrue(all(body["resource_plan_id"] == binding["id"] for body in holds))
+        self.assertEqual(result["resource_config_revision"], binding["revision"])
+
     def test_scheduled_run_due_during_cutover_aborts_before_mutation(self):
         self.target.airflow_state.return_value["scheduled_soon"] = ["daily"]
         with self.assertRaisesRegex(ValueError, "schedule is due"):
