@@ -8,7 +8,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from manifest import canonical, preflight
-from target_bundle import build_bundle
+from target_bundle import build_bundle, receipt_id
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -29,8 +29,9 @@ class Studio:
             raise ValueError("Studio token file is empty")
         self.query = "?" + urlencode({"project_id": project})
 
-    def call(self, path, data=None):
-        req = Request(self.base + "/orchestration/native-release/" + path + self.query,
+    def call(self, path, data=None, *, release_flow=False):
+        section = "release-flow" if release_flow else "native-release"
+        req = Request(self.base + "/orchestration/" + section + "/" + path + self.query,
                       data=json.dumps(data).encode() if data is not None else None,
                       headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"})
         try:
@@ -45,7 +46,7 @@ class Studio:
         return doc["data"]
 
 
-def prepare(client, stage, tag, manifest_path, configuration, policies, current_values):
+def prepare(client, stage, tag, manifest_path, configuration, policies, current_values, *, workflow=None):
     snapshot = preflight(tag, manifest_path, configuration)
     if snapshot["environment"] != stage:
         raise ValueError("Target configuration does not match the approved stage")
@@ -53,6 +54,27 @@ def prepare(client, stage, tag, manifest_path, configuration, policies, current_
     if not targets.get(stage):
         raise ValueError("Studio project is not bound to this environment")
     reference = {field: snapshot[field] for field in ("tag", "commit", "manifest_sha256")}
+    if workflow:
+        request_id, operation = workflow
+        if not receipt_id(request_id) or not receipt_id(operation):
+            raise ValueError("A managed release requires a request and an operation UUID")
+        result = client.call(f"requests/{request_id}/targets/{targets[stage]}/preflight", {}, release_flow=True)
+        request = result["request"]
+        resource_plan = result["resource_plan"]
+        stage_key = resource_plan["stage"]
+        proof = request["stages"].get(stage_key, {})
+        if (request["id"] != request_id or proof.get("resource_plan_id") != resource_plan["id"]
+                or not proof.get("approved_by")):
+            raise ValueError("Approve the exact managed release resource plan in Studio before publication")
+        verified = {"id": resource_plan["id"], "stage": stage, "env_id": targets[stage],
+                    **request["release"], "dag_source_sha256": proof["dag_source_sha256"]}
+        verified["dags"] = result["dags"]
+        provenance = {"request_id": request_id, "resource_plan_id": resource_plan["id"], "operation": operation}
+        if resource_plan["stage"] != stage:
+            # The destination binding was verified by ID. The local adapter uses its configured environment name.
+            resource_plan = {**resource_plan, "stage": stage}
+        return build_bundle(stage, tag, manifest_path, configuration, verified, policies, current_values,
+                            resource_plan=resource_plan, studio_release=provenance)
     verified = client.call(f"preflight/{stage}", reference)
     if verified.get("env_id") != targets[stage]:
         raise ValueError("Studio target changed while checking the release")

@@ -335,7 +335,7 @@ class GkeTarget:
                 raise ValueError("Native Worker does not use the verified Studio service binding")
 
 
-def publish(target, studio, inputs, journal, *, apply, timeout):
+def publish(target, studio, inputs, journal, *, apply, timeout, release_request_id=None):
     target.guard()
     active_manifest = target.manifest()
     values = target.values()
@@ -347,7 +347,9 @@ def publish(target, studio, inputs, journal, *, apply, timeout):
         baseline.write_bytes(canonical(values))
         if objects(target.render(baseline)) != objects(active_manifest):
             raise ValueError("Chart and post-renderer do not reproduce the live release")
-        plan = prepare(studio, target.stage, *inputs, values)
+        operation = str(uuid4())
+        workflow = {"workflow": (release_request_id, operation)} if release_request_id else {}
+        plan = prepare(studio, target.stage, *inputs, values, **workflow)
         if {item["metadata"]["labels"]["studio.datastrato.com/environment-id"] for item in plan["configmaps"]["items"]} != {
             STAGES[target.stage]
         }:
@@ -366,7 +368,6 @@ def publish(target, studio, inputs, journal, *, apply, timeout):
         if not apply:
             return {"state": "validated", "release": plan["release"]}
 
-        operation = str(uuid4())
         receipt = {"stage": target.stage, "operation": operation, "release": plan["release"],
                    "state": "acquiring"}
         if resource_binding:
@@ -384,7 +385,11 @@ def publish(target, studio, inputs, journal, *, apply, timeout):
             body = {"operation": operation}
             if action == "hold" and resource_binding:
                 body["resource_plan_id"] = resource_binding["id"]
-            response = studio.call(f"cutover/{target.stage}/{action}", body)
+            if release_request_id:
+                path = f"requests/{release_request_id}/targets/{STAGES[target.stage]}/{action}"
+                response = studio.call(path, body, release_flow=True)
+            else:
+                response = studio.call(f"cutover/{target.stage}/{action}", body)
             if response["operation"] != operation or response["state"] != ("held" if action == "hold" else "open"):
                 raise ValueError("Unexpected Studio cutover operation state")
             return response
@@ -437,6 +442,7 @@ def main():
     parser.add_argument("--chart", type=Path)
     parser.add_argument("--post-renderer", type=Path)
     parser.add_argument("--tag")
+    parser.add_argument("--release-request-id")
     parser.add_argument("--studio-api")
     parser.add_argument("--studio-token-file", type=Path)
     parser.add_argument("--manifest", type=Path)
@@ -464,7 +470,8 @@ def main():
                 raise ValueError("Only the isolated Studio release project is supported")
             studio = Studio(args.studio_api, args.studio_token_file, PROJECT)
             inputs = args.tag, args.manifest, args.configuration, policies
-            result = publish(target, studio, inputs, args.journal, apply=args.apply, timeout=args.drain_timeout)
+            result = publish(target, studio, inputs, args.journal, apply=args.apply, timeout=args.drain_timeout,
+                             release_request_id=args.release_request_id)
         print(canonical(result).decode(), end="")
     except (ValueError, OSError, KeyError) as error:
         parser.exit(1, f"{error}\n")
