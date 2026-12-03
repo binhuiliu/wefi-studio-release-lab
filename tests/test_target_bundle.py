@@ -1,14 +1,16 @@
 """Exercise release rendering against real Git commits and immutable tags."""
 
 from contextlib import chdir
+import io
 import json
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 from uuid import uuid4
+import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
 from manifest import canonical, digest, manifest
@@ -151,12 +153,31 @@ class TargetBundleTests(TestCase):
         receipt = {"id": request_id, "release": {
             key: verified[key] for key in ("tag", "commit", "manifest_sha256", "dependency_sha256")
         }, "stages": {"production": {"resource_plan_id": plan_id, "approved_by": "fixture-admin",
-                                     "dag_source_sha256": verified["dag_source_sha256"]}}}
+                                     "dag_source_sha256": verified["dag_source_sha256"]}},
+                   "flow": {"transitions": [{"target": "production", "channel": "git"}]}}
         reply = {"request": receipt, "resource_plan": plan, "dags": verified["dags"]}
         client = Mock()
         client.call.side_effect = [{"prod": "21"}, reply]
         bundle = prepare(client, "prod", "release-managed", expected, config, self.policies, self.values,
                          workflow=(request_id, operation))
+        artifact = io.BytesIO()
+        recorded = json.loads(expected.read_bytes())
+        with zipfile.ZipFile(artifact, "w") as archive:
+            archive.writestr("manifest.json", expected.read_bytes())
+            archive.writestr("manifest.ed25519", b"verified by Studio")
+            for filename in recorded["files"]:
+                archive.writestr("project/" + filename, Path(filename).read_bytes())
+        archive_bytes = artifact.getvalue()
+        client.target_package.return_value = archive_bytes, digest(archive_bytes)
+        receipt["flow"]["transitions"][0]["channel"] = "offline"
+        client.call.side_effect = [{"prod": "21"}, reply]
+        with patch("manifest.git", side_effect=AssertionError("Unexpected Git lookup")), \
+                patch("target_bundle.git", side_effect=AssertionError("Unexpected Git source lookup")), \
+                patch("target_bundle.subprocess.run", side_effect=AssertionError("Unexpected Git ancestry lookup")):
+            offline = prepare(client, "prod", "release-managed", None, config, self.policies, self.values,
+                              workflow=(request_id, operation))
+        self.assertEqual(offline, bundle)
+        client.target_package.assert_called_once_with(request_id, "21")
         provenance = {"request_id": request_id, "resource_plan_id": plan_id, "operation": operation}
         self.assertEqual(bundle["release"]["studio_release"], provenance)
         catalog = json.loads(bundle["configmaps"]["items"][0]["data"]["catalog.json"])

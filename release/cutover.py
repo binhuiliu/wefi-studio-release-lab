@@ -491,9 +491,9 @@ def main():
             values = target.values()
             result = {"target": target.namespace, "generation": values["generation"], "airflow": state}
         else:
-            if not all((args.chart, args.tag, args.studio_api, args.studio_token_file, args.manifest,
+            if not all((args.chart, args.tag, args.studio_api, args.studio_token_file,
                         args.configuration, args.policies)) or (args.apply and not args.journal):
-                parser.error("Publication requires Git, Studio and Helm inputs; --apply also requires --journal")
+                parser.error("Publication requires Studio and Helm inputs; --apply also requires --journal")
             policies = json.loads(args.policies.read_bytes())
             if not policies or any(p["project_id"] != PROJECT for p in policies.values()):
                 raise ValueError("Only the isolated Studio release project is supported")

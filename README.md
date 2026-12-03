@@ -60,6 +60,12 @@ the mounted catalog and source bytes in both Scheduler and Worker. Studio
 resumes after those checks and the read-only mock connectivity checks pass.
 Activate and manually trigger the first PROD rehearsal separately.
 
+For a managed offline or object-storage request, import the signed package
+and approve preflight in Studio. Use the managed request ID and Tag with
+the cutover command. It reads deployment files from the target's verified
+local package. The Git checkout and `--manifest` are required for Git-based
+requests and are optional for package-based requests.
+
 If Helm or post-upgrade verification fails, retain the local journal and
 keep new dispatches paused. Reconcile the exact Helm revision and the
 Scheduler and Worker mounts before resuming through the Studio cutover API
