@@ -151,6 +151,68 @@ class CutoverTests(TestCase):
         self.assertEqual(self.states()[-1], "upgrading")
         self.assertTrue(all(call.args[0].endswith("/hold") for call in self.studio.call.call_args_list))
 
+    def test_resume_pins_the_airflow_job_switch_after_target_readback(self):
+        self.plan["resource_binding"] = {"id": "plan", "revision": "config"}
+        proof = "a" * 64
+
+        def respond(path, data, **_):
+            if path.endswith("/resume"):
+                self.target.verify.assert_called_once_with(self.plan)
+                self.target.align_studio_dags.assert_called_once_with({"22": "new"}, {"11": "old"}, 0)
+                self.assertEqual(data["workflow_activation_sha256"], proof)
+                return {**data, "state": "open"}
+            return {**data, "state": "held", "pending_dispatches": 0, "pending_workflow_runs": 0,
+                    "workflow_activation_sha256": proof, "workflow_jobs": {"22": "new"},
+                    "retiring_workflow_jobs": {"11": "old"}}
+
+        self.studio.call.side_effect = respond
+        result = publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
+        self.assertEqual(result["workflow_jobs"], {"22": "new"})
+
+    def test_retry_after_lost_activation_response_only_reopens_the_verified_release(self):
+        self.plan["resource_binding"] = {"id": "plan", "revision": "config"}
+        proof = "a" * 64
+        resumptions = []
+
+        def respond(path, data, **_):
+            if path.endswith("/resume"):
+                resumptions.append(data.copy())
+                if len(resumptions) == 1:
+                    raise TimeoutError("Response lost after activation")
+                return {**data, "state": "open"}
+            return {**data, "state": "held", "pending_dispatches": 0, "workflow_activation_sha256": proof,
+                    "workflow_jobs": {"22": "new"}, "retiring_workflow_jobs": {}}
+
+        self.studio.call.side_effect = respond
+        with self.assertRaisesRegex(TimeoutError, "Response lost"):
+            publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
+        self.assertEqual(self.states()[-1], "verified")
+        self.target.manifest.side_effect = ["candidate"]
+        self.target.render.side_effect = ["candidate", "candidate"]
+        result = publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
+        self.assertEqual(resumptions, [{"operation": result["operation"], "workflow_activation_sha256": proof}] * 2)
+        self.target.upgrade.assert_called_once()
+        self.target.align_studio_dags.assert_called_once()
+        self.assertEqual(self.states()[-1], "open")
+
+    def test_unfinished_studio_workflow_aborts_without_activating_new_jobs(self):
+        self.plan["resource_binding"] = {"id": "plan", "revision": "config"}
+
+        def respond(path, data, **_):
+            if path.endswith("/resume"):
+                self.assertTrue(data["abort"])
+                self.assertNotIn("workflow_activation_sha256", data)
+                return {**data, "state": "open"}
+            return {**data, "state": "held", "pending_dispatches": 0, "pending_workflow_runs": 1,
+                    "workflow_activation_sha256": "b" * 64}
+
+        self.studio.call.side_effect = respond
+        with self.assertRaisesRegex(ValueError, "in-flight work"):
+            publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
+        self.target.align_studio_dags.assert_not_called()
+        self.target.upgrade.assert_not_called()
+        self.assertEqual(self.states()[-1], "aborted-before-upgrade")
+
     def test_migration_waits_for_the_target_receipt_before_helm(self):
         self.target.environment_id = "12345"
         for item in self.plan["configmaps"]["items"]:

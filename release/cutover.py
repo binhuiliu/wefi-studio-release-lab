@@ -48,6 +48,39 @@ print(json.dumps({"active_runs": active, "active_tasks": tasks,
                   "scheduled_soon": [name for name, date in scheduled if date <= cutoff]}))
 """
 
+ALIGN_STUDIO_DAGS = """
+import json, os
+from pathlib import Path
+for filename in ("STUDIO_AIRFLOW_ENV_FILE", "STUDIO_AIRFLOW_SETTINGS_FILE"):
+    values = json.loads(Path(os.environ[filename]).read_text())
+    os.environ.update({key: value for key, value in values.items() if key.startswith("AIRFLOW__")})
+from airflow.models import DagModel, DagRun
+from airflow.models.serialized_dag import SerializedDagModel
+from airflow.utils.session import create_session
+with create_session() as db:
+    target = set(incoming) | set(outgoing)
+    models = db.query(DagModel).filter(DagModel.dag_id.in_(target)).order_by(DagModel.dag_id).with_for_update().all()
+    pending = db.query(DagRun).filter(DagRun.dag_id.in_(target), DagRun.state.in_(("queued", "running"))).count()
+    if pending:
+        raise RuntimeError("Studio workflow DAGs still have queued or running Airflow runs")
+    parsed = {row.dag_id for row in db.query(SerializedDagModel.dag_id).filter(
+        SerializedDagModel.dag_id.in_(incoming)
+    )}
+    if set(incoming) - parsed or target != {row.dag_id for row in models}:
+        print(json.dumps({"ready": False}))
+    else:
+        for row in models:
+            if row.dag_id in incoming and (not row.is_active or row.next_dagrun_create_after is not None):
+                raise RuntimeError("An incoming Studio DAG is inactive or has an unexpected timed schedule")
+            row.is_paused = row.dag_id in outgoing
+        print(json.dumps({"ready": True}))
+"""
+
+
+def drain_pending(held):
+    return held["pending_dispatches"] or held.get("pending_workflow_runs", 0)
+
+
 MOUNTED_DIGESTS = """
 from hashlib import sha256
 import json, sys
@@ -314,6 +347,19 @@ class GkeTarget:
     def airflow_state(self):
         return self.worker_python(AIRFLOW_STATE)
 
+    def align_studio_dags(self, incoming, outgoing, timeout):
+        if not all(isinstance(key, str) and re.fullmatch(r"[1-9][0-9]{0,19}", key)
+                   for key in [*incoming, *outgoing]) or set(incoming) & set(outgoing):
+            raise ValueError("Invalid Studio-managed scheduler jobs")
+        if not incoming and not outgoing:
+            return
+        code = f"incoming = {sorted(incoming)!r}\noutgoing = {sorted(outgoing)!r}\n" + ALIGN_STUDIO_DAGS
+        deadline = time.monotonic() + timeout
+        while not self.worker_python(code)["ready"]:
+            if time.monotonic() >= deadline:
+                raise ValueError("Airflow has not serialized the registered Studio workflow DAGs")
+            time.sleep(5)
+
     def verify_bindings(self):
         check = "import os\nos.environ['STUDIO_MOCK_BINDING_NAMESPACE'] = " + repr(self.namespace) + "\n" + MOCK_BINDINGS
         if self.worker_python(check) != {"fineract": True, "dfbm": True}:
@@ -349,6 +395,32 @@ class GkeTarget:
                 raise ValueError("Native Worker does not use the verified Studio service binding")
 
 
+def resume_verified(target, studio, plan, active_manifest, candidate, previous, journal):
+    binding = plan.get("resource_binding") or {}
+    if (previous["release"] != plan["release"] or previous.get("resource_plan_id") != binding.get("id")
+            or previous.get("resource_config_revision") != binding.get("revision")
+            or objects(active_manifest) != objects(candidate)):
+        raise ValueError("The verified target no longer matches the recorded release")
+    target.verify(plan)
+    request_id = previous["release_request_id"]
+    operation = previous["operation"]
+    path = f"requests/{request_id}/targets/{target.environment_id}/resume"
+    response = studio.call(path, {"operation": operation,
+                           "workflow_activation_sha256": previous["workflow_activation_sha256"]}, release_flow=True)
+    if response["operation"] != operation or response["state"] != "open":
+        raise ValueError("Unexpected Studio cutover operation state")
+    result = {**previous, "state": "open"}
+    append_checkpoint(journal, result)
+    return result
+
+
+def append_checkpoint(journal, receipt):
+    with journal.open("a") as output:
+        output.write(json.dumps(receipt) + "\n")
+        output.flush()
+        os.fsync(output.fileno())
+
+
 def publish(target, studio, inputs, journal, *, apply, timeout, release_request_id=None):
     target.guard()
     active_manifest = target.manifest()
@@ -364,7 +436,12 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         previous = None
         if apply and journal.exists():
             previous = json.loads(journal.read_text().splitlines()[-1])
-            if previous.get("state") not in {"held", "migrating", "migration-verified"} or not release_request_id:
+            recoverable = previous.get("state") in {"held", "migrating", "migration-verified"}
+            if previous.get("state") == "verified":
+                recoverable = previous.get("release_request_id") == release_request_id and bool(
+                    previous.get("workflow_activation_sha256")
+                )
+            if not recoverable or not release_request_id:
                 raise ValueError("Reconcile the existing release journal before retrying")
         operation = previous["operation"] if previous else str(uuid4())
         workflow = {"workflow": (release_request_id, operation)} if release_request_id else {}
@@ -381,6 +458,8 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         if target.resource_overlay:
             target.resource_overlay.write_bytes(canonical({"binding": resource_binding}))
         candidate = target.render(proposed)
+        if previous and previous["state"] == "verified":
+            return resume_verified(target, studio, plan, active_manifest, candidate, previous, journal)
         expected_changes(active_manifest, candidate, values, plan)
         target.apply_maps(plan, dry_run=True)
         target.verify_bindings()
@@ -389,6 +468,8 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
 
         receipt = {"stage": target.stage, "operation": operation, "release": plan["release"],
                    "state": "acquiring"}
+        if release_request_id:
+            receipt["release_request_id"] = release_request_id
         if resource_binding:
             receipt["resource_plan_id"] = resource_binding["id"]
             receipt["resource_config_revision"] = resource_binding["revision"]
@@ -401,13 +482,10 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
             journal.touch(mode=0o600, exist_ok=False)
         def checkpoint(state):
             receipt["state"] = state
-            with journal.open("a") as output:
-                output.write(json.dumps(receipt) + "\n")
-                output.flush()
-                os.fsync(output.fileno())
+            append_checkpoint(journal, receipt)
 
-        def gate(action):
-            body = {"operation": operation}
+        def gate(action, **parameters):
+            body = {"operation": operation, **parameters}
             if action == "hold" and resource_binding:
                 body["resource_plan_id"] = resource_binding["id"]
             if release_request_id:
@@ -430,14 +508,14 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
                 activity = target.airflow_state()
                 if activity["scheduled_soon"]:
                     raise ValueError("An Airflow schedule is due within the cutover window")
-                if not busy(activity) and held["pending_dispatches"] == 0:
+                if not busy(activity) and not drain_pending(held):
                     break
                 if time.monotonic() >= deadline:
                     raise ValueError("Airflow or Studio still has in-flight work")
                 time.sleep(5)
                 held = gate("hold")
             if (target.manifest() != active_manifest or target.values() != values
-                    or busy(target.airflow_state()) or gate("hold")["pending_dispatches"]):
+                    or busy(target.airflow_state()) or drain_pending(gate("hold"))):
                 raise ValueError("Target changed during cutover preflight")
             if migrations:
                 path = f"requests/{release_request_id}/targets/{target.environment_id}/migrate"
@@ -453,11 +531,12 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
                 if not gate("hold").get("migrations_verified"):
                     raise ValueError("Studio has not verified the target migrations")
             target.apply_maps(plan, dry_run=False)
-            if busy(target.airflow_state()) or gate("hold")["pending_dispatches"]:
+            if busy(target.airflow_state()) or drain_pending(gate("hold")):
                 raise ValueError("New work appeared before Helm activation")
         except Exception:
             if not migrations:
-                gate("resume")
+                parameters = {"abort": True} if held.get("workflow_activation_sha256") else {}
+                gate("resume", **parameters)
                 checkpoint("aborted-before-upgrade")
             raise
 
@@ -467,8 +546,13 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         if objects(target.manifest()) != objects(candidate):
             raise ValueError("Live Helm release differs from its verified render")
         target.verify(plan)
+        activation = held.get("workflow_activation_sha256")
+        if activation:
+            target.align_studio_dags(held["workflow_jobs"], held["retiring_workflow_jobs"], timeout)
+            receipt["workflow_activation_sha256"] = activation
+            receipt["workflow_jobs"] = held["workflow_jobs"]
         checkpoint("verified")
-        gate("resume")
+        gate("resume", **({"workflow_activation_sha256": activation} if activation else {}))
         checkpoint("open")
         return receipt
 
