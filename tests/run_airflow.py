@@ -10,6 +10,8 @@ import os
 from pathlib import Path
 import sys
 from threading import Thread
+from types import ModuleType
+from unittest.mock import Mock, patch
 
 from airflow import settings
 from airflow.models import DagBag, DagRun
@@ -53,10 +55,22 @@ def run(case, stack):
     dagbag = DagBag(dag_folder=str(source), include_examples=False)
     assert not dagbag.import_errors, dagbag.import_errors
     dag = dagbag.dags["native.fineract_batch"]
-    result = dag.test(
-        execution_date=datetime(2026, 1, 2, tzinfo=timezone.utc),
-        run_conf={"business_date": "2026-01-02"},
-    )
+    runtime = ModuleType("recurvedata.orchestration.release_runtime")
+    runtime.read_postgres_release_rows = Mock(return_value={
+        "rows": [{"synthetic_marker": "fixture-uat"}], "configuration": {"revision": "fixture-revision"},
+    })
+    with patch.dict(sys.modules, {runtime.__name__: runtime}):
+        result = dag.test(
+            execution_date=datetime(2026, 1, 2, tzinfo=timezone.utc),
+            run_conf={"business_date": "2026-01-02"},
+        )
+    runtime.read_postgres_release_rows.assert_called_once_with("ods.release_input", ["synthetic_marker"], limit=2)
+    with create_session() as session:
+        saved = session.get(DagRun, result.id)
+        input_task = saved.get_task_instance("read_release_input", session=session)
+        assert input_task.xcom_pull(task_ids="read_release_input", session=session) == {
+            "marker": "fixture-uat", "configuration_revision": "fixture-revision",
+        }
     expected = DagRunState.FAILED if case in {"failed", "retry"} else DagRunState.SUCCESS
     assert result.state == expected, result.state
     receipt = {"case": case, "dag_id": dag.dag_id, "run_id": result.run_id,
