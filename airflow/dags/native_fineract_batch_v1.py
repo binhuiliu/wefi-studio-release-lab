@@ -118,7 +118,7 @@ with DAG(
     max_active_runs=1,
     is_paused_upon_creation=True,
     params={"business_date": Param(None, type=["null", "string"], format="date")},
-    tags=["release-lab"],
+    tags=["release-lab", "fineract", "simulation"],
 ):
     business_date = get_business_date()
     previous_group = None
