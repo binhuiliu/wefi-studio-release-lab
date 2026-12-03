@@ -1,52 +1,99 @@
 {
-  "format": 1,
-  "services": [
-    "fineract_api"
-  ],
+  "connections": [],
+  "dbt_profiles": [],
   "default_tables": {
     "ods.release_customer": {
       "connection": "rehearsal_db",
       "table": "release_customer"
     }
   },
+  "execution_identity": false,
+  "format": 1,
+  "read_tables": [],
+  "secrets": [],
+  "services": [
+    "fineract_api"
+  ],
   "sql_migrations": {
-    "create_release_customer": {
-      "target": "ods.release_customer",
-      "file": "studio/migrations/create_release_customer.sql",
-      "before": [],
+    "add_release_risk": {
       "after": [
         {
           "name": "id",
-          "type": "BIGINT",
-          "nullable": false
+          "nullable": false,
+          "type": "BIGINT"
+        },
+        {
+          "name": "risk_level",
+          "nullable": true,
+          "type": "VARCHAR(24)"
         }
-      ]
-    },
-    "add_release_risk": {
-      "target": "ods.release_customer",
-      "file": "studio/migrations/add_release_risk.sql",
-      "depends_on": [
-        "create_release_customer"
       ],
       "before": [
         {
           "name": "id",
-          "type": "BIGINT",
-          "nullable": false
+          "nullable": false,
+          "type": "BIGINT"
         }
       ],
+      "depends_on": [
+        "create_release_customer"
+      ],
+      "file": "studio/migrations/add_release_risk.sql",
+      "target": "ods.release_customer"
+    },
+    "add_release_source": {
       "after": [
         {
           "name": "id",
-          "type": "BIGINT",
-          "nullable": false
+          "nullable": false,
+          "type": "BIGINT"
         },
         {
           "name": "risk_level",
-          "type": "VARCHAR(24)",
-          "nullable": true
+          "nullable": true,
+          "type": "VARCHAR(24)"
+        },
+        {
+          "name": "source_system",
+          "nullable": true,
+          "type": "VARCHAR(32)"
         }
-      ]
+      ],
+      "before": [
+        {
+          "name": "id",
+          "nullable": false,
+          "type": "BIGINT"
+        },
+        {
+          "name": "risk_level",
+          "nullable": true,
+          "type": "VARCHAR(24)"
+        }
+      ],
+      "depends_on": [
+        "add_release_risk"
+      ],
+      "file": "studio/migrations/add_release_source.sql",
+      "risk": "standard",
+      "target": "ods.release_customer"
+    },
+    "create_release_customer": {
+      "after": [
+        {
+          "name": "id",
+          "nullable": false,
+          "type": "BIGINT"
+        }
+      ],
+      "before": [],
+      "depends_on": [],
+      "file": "studio/migrations/create_release_customer.sql",
+      "target": "ods.release_customer"
     }
-  }
+  },
+  "variables": {},
+  "write_tables": [
+    "ods.release_customer"
+  ]
 }
