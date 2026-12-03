@@ -54,6 +54,21 @@ class TargetBundleTests(TestCase):
         self.assertEqual(binding["url"], endpoint)
         self.assertEqual(binding["revision"], plan["config_revision"])
 
+    def test_separate_namespace_accepts_only_its_own_mock_endpoint(self):
+        namespace = "studio-release-lab-independent-prod"
+        source = {"tag": "release-first", "commit": "a" * 40, "manifest_sha256": "b" * 64}
+        verified = {"env_id": "842"}
+        endpoint = f"http://release-lab-fineract.{namespace}.svc.cluster.local:8080"
+        plan = {
+            **source, "stage": "prod", "env_id": "842", "id": str(uuid4()),
+            "config_revision": str(uuid4()), "config_sha256": "d" * 64,
+            "resources": {"services": {"fineract_api": {"url": endpoint, "credential": None}}},
+        }
+        files = {"studio/release-resources.json": "c" * 64}
+        self.assertEqual(prepare_resource_binding("prod", source, verified, files, plan, namespace=namespace)["url"], endpoint)
+        with self.assertRaisesRegex(ValueError, "only be sent"):
+            prepare_resource_binding("prod", source, verified, files, plan)
+
     def git(self, *args):
         return subprocess.check_output(
             ["git", "-c", "user.name=Release Fixture", "-c", "user.email=fixture@example.invalid", *args],

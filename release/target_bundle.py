@@ -76,7 +76,14 @@ def read_dag(source, path, expected_id):
     return source.decode("utf-8")
 
 
-def prepare_resource_binding(stage, snapshot, verified, files, plan, *, managed=False):
+def execution_namespace(stage, namespace=None):
+    selected = namespace or f"studio-release-lab-{stage}"
+    if not re.fullmatch(r"studio-release-lab-(?:[a-z0-9]+-)*" + stage, selected) or len(selected) > 63:
+        raise ValueError("Expected an isolated GKE rehearsal namespace for this stage")
+    return selected
+
+
+def prepare_resource_binding(stage, snapshot, verified, files, plan, *, managed=False, namespace=None):
     if "studio/release-resources.json" not in files:
         if plan is not None:
             raise ValueError("An undeclared release cannot use a resource plan")
@@ -104,7 +111,7 @@ def prepare_resource_binding(stage, snapshot, verified, files, plan, *, managed=
             raise ValueError("Rehearsal migrations require an approved managed PostgreSQL target")
     elif tables or connections:
         raise ValueError("Rehearsal data connections require an approved release migration")
-    endpoint = f"http://release-lab-fineract.studio-release-lab-{stage}.svc.cluster.local:8080"
+    endpoint = f"http://release-lab-fineract.{execution_namespace(stage, namespace)}.svc.cluster.local:8080"
     if service["url"].rstrip("/") != endpoint:
         raise ValueError("The rehearsal credential may only be sent to this environment's mock service")
     return {"id": plan["id"], "revision": plan["config_revision"], "sha256": plan["config_sha256"],
@@ -113,10 +120,11 @@ def prepare_resource_binding(stage, snapshot, verified, files, plan, *, managed=
 
 
 def build_bundle(stage, tag, manifest_path, config_path, verified, policies, current_values,
-                 promotion=None, resource_plan=None, studio_release=None, package=None):
+                 promotion=None, resource_plan=None, studio_release=None, package=None, *, namespace=None):
     snapshot, files = read_snapshot(stage, tag, manifest_path, config_path, verified, promotion, studio_release, package)
-    binding = prepare_resource_binding(stage, snapshot, verified, files, resource_plan, managed=studio_release is not None)
-    namespace = f"studio-release-lab-{stage}"
+    namespace = execution_namespace(stage, namespace)
+    binding = prepare_resource_binding(stage, snapshot, verified, files, resource_plan,
+                                       managed=studio_release is not None, namespace=namespace)
     existing = current_values.get("orchestration") or {}
     if not existing.get("enabled") or not existing.get("settingsSecret") or not existing.get("nativeClientSecret"):
         raise ValueError("Prepare the isolated target's native execution runtime first")

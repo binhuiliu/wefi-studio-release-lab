@@ -87,7 +87,7 @@ def read_target_package(payload, sha256, release):
     return manifest, sources
 
 
-def prepare(client, stage, tag, manifest_path, configuration, policies, current_values, *, workflow=None):
+def prepare(client, stage, tag, manifest_path, configuration, policies, current_values, *, workflow=None, namespace=None):
     targets = client.call("targets")
     if not targets.get(stage):
         raise ValueError("Studio project is not bound to this environment")
@@ -115,7 +115,7 @@ def prepare(client, stage, tag, manifest_path, configuration, policies, current_
         if channel in {"offline", "object_storage"}:
             package = read_target_package(*client.target_package(request_id, targets[stage]), request["release"])
         return build_bundle(stage, tag, manifest_path, configuration, verified, policies, current_values,
-                            resource_plan=resource_plan, studio_release=provenance, package=package)
+                            resource_plan=resource_plan, studio_release=provenance, package=package, namespace=namespace)
     if manifest_path is None:
         raise ValueError("A Git release requires its expected manifest")
     snapshot = preflight(tag, manifest_path, configuration)
@@ -130,7 +130,7 @@ def prepare(client, stage, tag, manifest_path, configuration, policies, current_
     resource_plan = (
         client.call(f"resource-plan/{stage}", reference) if "studio/release-resources.json" in files else None
     )
-    return build_bundle(stage, tag, manifest_path, configuration, verified, policies, current_values, approved, resource_plan)
+    return build_bundle(stage, tag, manifest_path, configuration, verified, policies, current_values, approved, resource_plan, namespace=namespace)
 
 
 if __name__ == "__main__":
