@@ -1,0 +1,57 @@
+{
+  "asset_id": "studio-572988072258211840",
+  "description": "",
+  "format": 1,
+  "graph": [
+    [
+      "lab_workflow_extract",
+      "lab_workflow_check"
+    ]
+  ],
+  "kind": "advanced_pipeline",
+  "models": [],
+  "name": "Project Git workflow and ingestion lab",
+  "nodes": [
+    {
+      "config": {
+        "source": {
+          "data_source_name": "rehearsal_read_db",
+          "sql": "SELECT 1"
+        }
+      },
+      "latest_only": false,
+      "name": "Check lab rows",
+      "node_key": "lab_workflow_check",
+      "operator": "SQLOperator",
+      "skip_downstream": false,
+      "skip_self": false
+    },
+    {
+      "config": {
+        "source": {
+          "dump": {
+            "config": {
+              "data_source_name": "rehearsal_read_db",
+              "sql": "SELECT 1 AS customer_id"
+            },
+            "name": "DBAPIDumpTask"
+          },
+          "load": {
+            "config": {
+              "data_source_name": "rehearsal_read_db",
+              "table": "lab_review_fixture"
+            },
+            "name": "PostgresqlLoadTask"
+          }
+        }
+      },
+      "latest_only": false,
+      "name": "Extract lab rows",
+      "node_key": "lab_workflow_extract",
+      "operator": "TransferOperator",
+      "skip_downstream": false,
+      "skip_self": false
+    }
+  ],
+  "variables": []
+}
