@@ -2,6 +2,10 @@
   "connections": [],
   "dbt_profiles": ["release_models"],
   "default_tables": {
+    "ods.lab_batch_ingestion": {
+      "connection": "rehearsal_db",
+      "table": "lab_batch_ingestion"
+    },
     "ods.lab_git_review_customer": {
       "connection": "rehearsal_db",
       "table": "lab_git_review_customer"
@@ -23,6 +27,19 @@
     "fineract_api"
   ],
   "sql_migrations": {
+    "create_lab_batch_ingestion": {
+      "after": [
+        {
+          "name": "synthetic_marker",
+          "nullable": false,
+          "type": "TEXT"
+        }
+      ],
+      "before": [],
+      "depends_on": [],
+      "file": "studio/migrations/create_lab_batch_ingestion.sql",
+      "target": "ods.lab_batch_ingestion"
+    },
     "add_release_risk": {
       "after": [
         {
@@ -116,6 +133,7 @@
   },
   "variables": {"release_label": {"type": "string", "required": true}},
   "write_tables": [
+    "ods.lab_batch_ingestion",
     "ods.lab_git_review_customer",
     "ods.release_customer"
   ]

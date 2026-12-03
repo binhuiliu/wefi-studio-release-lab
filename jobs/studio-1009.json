@@ -1,0 +1,34 @@
+{
+  "asset_id": "studio-1009",
+  "format": 1,
+  "graph": [],
+  "kind": "ingestion_pipeline",
+  "models": [],
+  "name": "Release Lab batch ingestion",
+  "nodes": [
+    {
+      "config": {
+        "source": {
+          "dump": {
+            "config": {
+              "data_source_name": "rehearsal_read_db",
+              "table": "ods.release_input"
+            },
+            "name": "DBAPIDumpTask"
+          },
+          "load": {
+            "config": {
+              "data_source_name": "rehearsal_db",
+              "table": "ods.lab_batch_ingestion"
+            },
+            "name": "PostgresqlLoadTask"
+          }
+        }
+      },
+      "name": "Copy release input to the target database",
+      "node_key": "release_input_copy",
+      "operator": "TransferOperator"
+    }
+  ],
+  "variables": []
+}
