@@ -1,0 +1,416 @@
+"""Publish an approved Tag to the isolated GKE UAT or PROD execution target."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+from uuid import uuid4
+
+import yaml
+
+from manifest import canonical, digest
+from studio_target import Studio, prepare
+
+CONTEXT = "gke_crested-mercury-472306-u9_us-central1_wefi-autopilot-20261020"
+CLUSTER_UID = "dad6c471-ee5f-45ea-93df-4ba90c1dd99f"
+PROJECT = 572532503192236032
+STAGES = {"uat": "572537019553366016", "prod": "572537034736746496"}
+WORKLOADS = ("statefulset/studio-execution", "statefulset/studio-execution-native-worker",
+             "deployment/studio-execution-native-webserver")
+
+AIRFLOW_STATE = """
+import json, os
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+for filename in ("STUDIO_AIRFLOW_ENV_FILE", "STUDIO_AIRFLOW_SETTINGS_FILE"):
+    values = json.loads(Path(os.environ[filename]).read_text())
+    os.environ.update({key: value for key, value in values.items() if key.startswith("AIRFLOW__")})
+from airflow.models import DagModel, DagRun, TaskInstance
+from airflow.utils.session import create_session
+with create_session() as db:
+    active = db.query(DagRun).filter(DagRun.state.in_(("queued", "running"))).count()
+    tasks = db.query(TaskInstance).filter(TaskInstance.state.in_(
+        ("scheduled", "queued", "running", "up_for_retry", "up_for_reschedule", "deferred",
+         "restarting"))).count()
+    scheduled = db.query(DagModel.dag_id, DagModel.next_dagrun_create_after).filter(
+        DagModel.is_active, ~DagModel.is_paused, DagModel.next_dagrun_create_after.is_not(None)
+    ).order_by(DagModel.dag_id).all()
+cutoff = datetime.now(timezone.utc) + timedelta(minutes=35)
+print(json.dumps({"active_runs": active, "active_tasks": tasks,
+                  "scheduled_dags": {name: date.isoformat() for name, date in scheduled},
+                  "scheduled_soon": [name for name, date in scheduled if date <= cutoff]}))
+"""
+
+MOUNTED_DIGESTS = """
+from hashlib import sha256
+import json, sys
+from pathlib import Path
+catalog = Path('/execution-native-catalog/catalog.json')
+dags = Path('/runtime/airflow/dags/native')
+files = {path.name: sha256(path.read_bytes()).hexdigest() for path in dags.glob('*.py')}
+print(json.dumps({"catalog": sha256(catalog.read_bytes()).hexdigest(), "dags": files}))
+"""
+
+MOCK_BINDINGS = """
+import json, os
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+from uuid import uuid4
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+opener = build_opener(NoRedirect())
+bindings = {}
+for service in ("fineract", "dfbm"):
+    endpoint = os.environ.get(f"LAB_{service.upper()}_URL")
+    token = os.environ.get(f"LAB_{service.upper()}_TOKEN")
+    authorized = False
+    if endpoint == f"http://release-lab-{service}:8080" and token:
+        request = Request(f"{endpoint}/operations/{uuid4()}", headers={"Authorization": f"Bearer {token}"})
+        try:
+            with opener.open(request, timeout=5):
+                pass
+        except HTTPError as error:
+            authorized = error.code == 404
+        except (URLError, TimeoutError):
+            pass
+    bindings[service] = authorized
+print(json.dumps(bindings))
+"""
+
+
+def objects(manifest):
+    result = {}
+    for doc in yaml.safe_load_all(manifest):
+        if doc:
+            key = doc["kind"], doc["metadata"]["name"]
+            if key in result:
+                raise ValueError(f"Duplicate manifest object {key}")
+            result[key] = doc
+    return result
+
+
+def retain_overlays(active_manifest, rendered_manifest):
+    active = objects(active_manifest)
+    rendered = objects(rendered_manifest)
+    for workload, name, field in (("studio-execution", "dp-server", "image"),
+                                  ("studio-execution-native-worker", "worker", "envFrom")):
+        def get_container(manifest):
+            workload_spec = manifest[("StatefulSet", workload)]["spec"]["template"]["spec"]
+            return next(c for c in workload_spec["containers"] if c["name"] == name)
+        before = get_container(active)
+        after = get_container(rendered)
+        if field in before:
+            after[field] = before[field]
+    return yaml.safe_dump_all(rendered.values())
+
+
+def busy(state):
+    return state["active_runs"] or state["active_tasks"] or state["scheduled_soon"]
+
+
+def expected_changes(previous, candidate, current_values, plan):
+    old = objects(previous)
+    new = objects(candidate)
+    generation = current_values["generation"]
+    old_job = ("Job", f"studio-execution-migrate-{generation}")
+    new_job = ("Job", f"studio-execution-migrate-{generation + 1}")
+    if old.keys() - new.keys() != {old_job} or new.keys() - old.keys() != {new_job}:
+        raise ValueError("Unexpected objects added or removed by the Helm chart")
+    new[old_job] = new.pop(new_job)
+    new[old_job]["metadata"]["name"] = old_job[1]
+    hash_key = "studio.datastrato.com/runtime-hash"
+    previous_hash = old[old_job]["metadata"]["annotations"][hash_key]
+    runtime_hash = new[old_job]["metadata"]["annotations"][hash_key]
+    if not re.fullmatch(r"[0-9a-f]{64}", runtime_hash):
+        raise ValueError("Unexpected migration runtime hash")
+    new[old_job]["metadata"]["annotations"][hash_key] = previous_hash
+    role = new[("Role", "studio-execution-observe")]
+    for rule in role["rules"]:
+        if rule.get("apiGroups") == ["batch"] and rule.get("resourceNames") == [new_job[1]]:
+            rule["resourceNames"] = [old_job[1]]
+    current = current_values["orchestration"]
+    desired = plan["values_overrides"]["orchestration"]
+    # Revert only known publication fields, then compare every object.
+    for key in old:
+        kind, name = key
+        if kind not in {"Job", "StatefulSet", "Deployment"}:
+            continue
+        before = old[key]["spec"]["template"]
+        after = new[key]["spec"]["template"]
+        if name not in {"studio-execution", "studio-execution-native-webserver",
+                        "studio-execution-native-worker", old_job[1]}:
+            continue
+        before_metadata = before.get("metadata", {})
+        after_metadata = after.get("metadata", {})
+        if name == "studio-execution":
+            if after_metadata["annotations"][hash_key] != runtime_hash:
+                raise ValueError("Scheduler and migration use different runtime configuration")
+            after_metadata["annotations"][hash_key] = previous_hash
+        for field in ("studio.datastrato.com/generation", "studio.datastrato.com/orchestration-hash"):
+            if field in before_metadata.get("annotations", {}):
+                expected = str(generation + 1) if field.endswith("/generation") else None
+                current_annotation = after_metadata["annotations"][field]
+                if expected is not None and current_annotation != expected:
+                    raise ValueError("Unexpected rollout generation annotation")
+                after_metadata["annotations"][field] = before_metadata["annotations"][field]
+        if kind != "Job":
+            volume_prefix = "native-" if name == "studio-execution" else ""
+            volumes = {volume["name"]: volume for volume in after["spec"]["volumes"]}
+            for volume, field in (("catalog", "catalogConfigMap"), ("dags", "dagsConfigMap")):
+                cm = volumes[volume_prefix + volume]["configMap"]
+                if cm["name"] != desired[field]:
+                    raise ValueError("Target chart omitted an approved ConfigMap")
+                cm["name"] = current[field]
+        for container_type in ("containers", "initContainers"):
+            old_containers = {c["name"]: c for c in before["spec"].get(container_type, [])}
+            for container in after["spec"].get(container_type, []):
+                original = old_containers.get(container["name"])
+                if original is None:
+                    continue
+                for env in container.get("env", []):
+                    if env["name"] == "STUDIO_MIGRATION_REVISION":
+                        if env["value"] != str(generation + 1):
+                            raise ValueError("Unexpected migration generation")
+                        env["value"] = str(generation)
+                    if env["name"] == "STUDIO_MIGRATION_JOB":
+                        if env["value"] != new_job[1]:
+                            raise ValueError("Unexpected migration readiness Job")
+                        env["value"] = old_job[1]
+                mounts = container.get("volumeMounts", [])
+                old_mounts = original.get("volumeMounts", [])
+                if mounts == old_mounts:
+                    continue
+                source_root = "/runtime/airflow/dags/native/"
+                def source_mount(mount):
+                    return mount["mountPath"].startswith(source_root)
+                actual_files = [m["subPath"] for m in mounts if source_mount(m)]
+                if sorted(actual_files) != desired["dagFiles"] or any(
+                    m["mountPath"] != source_root + m["subPath"] or not m.get("readOnly")
+                    or m["name"] not in {"native-dags", "dags"} for m in mounts if source_mount(m)
+                ):
+                    raise ValueError("Unexpected source mounts in target chart")
+                if [m for m in old_mounts if not source_mount(m)] != [m for m in mounts if not source_mount(m)]:
+                    raise ValueError("Chart changes unrelated mounts")
+                container["volumeMounts"] = old_mounts
+    if old != new:
+        raise ValueError(f"Chart changes fields outside this publication: {[key for key in old if old[key] != new[key]]}")
+
+
+class GkeTarget:
+    def __init__(self, stage, kubeconfig, helm, chart, post_renderer=None):
+        self.stage = stage
+        self.namespace = f"studio-release-lab-{stage}"
+        self.kube = ["kubectl", "--kubeconfig", str(kubeconfig), "--context", CONTEXT]
+        self.helm = [str(helm), "--kubeconfig", str(kubeconfig), "--kube-context", CONTEXT, "-n", self.namespace]
+        self.chart = str(chart)
+        self.renderer = ["--post-renderer", str(post_renderer)] if post_renderer else []
+
+    def retain_current_overlays(self, manifest, directory):
+        if self.renderer:
+            return
+        source = directory / "active.yaml"
+        source.write_text(manifest)
+        script = directory / "keep-overlays"
+        command = shlex.join((sys.executable, str(Path(__file__).resolve()), "--retain-overlays", str(source)))
+        script.write_text(f"#!/bin/sh\nexec {command}\n")
+        script.chmod(0o700)
+        self.renderer = ["--post-renderer", str(script)]
+
+    def run(self, command, *args, timeout=45, data=None):
+        try:
+            result = subprocess.run(command + list(args), check=True, capture_output=True, text=True,
+                                    timeout=timeout, input=data)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            # Values and chart diagnostics can carry operator secrets.
+            raise ValueError(f"Target command failed: {Path(command[0]).name} {args[0]}") from error
+        return result.stdout
+
+    def guard(self):
+        cluster = self.run(self.kube, "get", "ns", "kube-system", "-o", "jsonpath={.metadata.uid}")
+        doc = json.loads(self.run(self.kube, "get", "ns", self.namespace, "-o", "json"))
+        if cluster != CLUSTER_UID or doc["metadata"]["labels"].get("studio-release-lab") != self.stage:
+            raise ValueError("Unexpected GKE cluster or lab namespace")
+
+    def manifest(self):
+        return self.run(self.helm, "get", "manifest", self.namespace)
+
+    def values(self):
+        return json.loads(self.run(self.helm, "get", "values", self.namespace, "-o", "json"))
+
+    def worker_python(self, code, scheduler=False):
+        pod, container = ("studio-execution-0", "scheduler") if scheduler else (
+            "studio-execution-native-worker-0", "worker")
+        output = self.run(self.kube, "-n", self.namespace, "exec", pod, "-c", container, "--",
+                          "/opt/airflow-env/bin/python", "-c", code)
+        return json.loads(output.splitlines()[-1])
+
+    def airflow_state(self):
+        return self.worker_python(AIRFLOW_STATE)
+
+    def verify_bindings(self):
+        if self.worker_python(MOCK_BINDINGS) != {"fineract": True, "dfbm": True}:
+            raise ValueError("Native Worker cannot read both environment-local mock services")
+
+    def render(self, values_file):
+        return self.run(self.helm, "template", self.namespace, self.chart, "--is-upgrade", "-f", str(values_file),
+                        *self.renderer)
+
+    def apply_maps(self, plan, dry_run):
+        self.run(self.kube, "apply", "-n", self.namespace, "--server-side", "--field-manager=studio-release-lab",
+                 *(["--dry-run=server"] if dry_run else []), "-f", "-", data=canonical(plan["configmaps"]).decode())
+
+    def upgrade(self, values_file):
+        self.run(self.helm, "upgrade", self.namespace, self.chart, "-f", str(values_file), *self.renderer,
+                 "--atomic", "--wait", "--wait-for-jobs", "--timeout", "10m", timeout=1230)
+
+    def verify(self, plan):
+        for workload in WORKLOADS:
+            self.run(self.kube, "rollout", "status", workload, "-n", self.namespace, "--timeout=120s", timeout=125)
+        catalog, dags = (item["data"] for item in plan["configmaps"]["items"])
+        expected = {"catalog": digest(catalog["catalog.json"].encode()),
+                    "dags": {name: digest(source.encode()) for name, source in dags.items()}}
+        if self.worker_python(MOUNTED_DIGESTS, scheduler=True) != expected:
+            raise ValueError("Scheduler files do not match the approved Tag")
+        if self.worker_python(MOUNTED_DIGESTS) != expected:
+            raise ValueError("Worker files do not match the approved Tag")
+        self.verify_bindings()
+
+
+def publish(target, studio, inputs, journal, *, apply, timeout):
+    target.guard()
+    active_manifest = target.manifest()
+    values = target.values()
+    with TemporaryDirectory() as directory:
+        base = Path(directory)
+        target.retain_current_overlays(active_manifest, base)
+        baseline = base / "baseline.json"
+        proposed = base / "proposed.json"
+        baseline.write_bytes(canonical(values))
+        if objects(target.render(baseline)) != objects(active_manifest):
+            raise ValueError("Chart and post-renderer do not reproduce the live release")
+        plan = prepare(studio, target.stage, *inputs, values)
+        if {item["metadata"]["labels"]["studio.datastrato.com/environment-id"] for item in plan["configmaps"]["items"]} != {
+            STAGES[target.stage]
+        }:
+            raise ValueError("Studio returned a different environment binding")
+        updated_values = {**values, **plan["values_overrides"]}
+        proposed.write_bytes(canonical(updated_values))
+        candidate = target.render(proposed)
+        expected_changes(active_manifest, candidate, values, plan)
+        target.apply_maps(plan, dry_run=True)
+        target.verify_bindings()
+        if not apply:
+            return {"state": "validated", "release": plan["release"]}
+
+        operation = str(uuid4())
+        receipt = {"stage": target.stage, "operation": operation, "release": plan["release"],
+                   "state": "acquiring"}
+        journal.touch(mode=0o600, exist_ok=False)
+        def checkpoint(state):
+            receipt["state"] = state
+            with journal.open("a") as output:
+                output.write(json.dumps(receipt) + "\n")
+                output.flush()
+                os.fsync(output.fileno())
+
+        def gate(action):
+            response = studio.call(f"cutover/{target.stage}/{action}", {"operation": operation})
+            if response["operation"] != operation or response["state"] != ("held" if action == "hold" else "open"):
+                raise ValueError("Unexpected Studio cutover operation state")
+            return response
+
+        checkpoint("acquiring")
+        held = gate("hold")
+        checkpoint("held")
+        try:
+            deadline = time.monotonic() + timeout
+            while True:
+                activity = target.airflow_state()
+                if activity["scheduled_soon"]:
+                    raise ValueError("An Airflow schedule is due within the cutover window")
+                if not busy(activity) and held["pending_dispatches"] == 0:
+                    break
+                if time.monotonic() >= deadline:
+                    raise ValueError("Airflow or Studio still has in-flight work")
+                time.sleep(5)
+                held = gate("hold")
+            if (target.manifest() != active_manifest or target.values() != values
+                    or busy(target.airflow_state()) or gate("hold")["pending_dispatches"]):
+                raise ValueError("Target changed during cutover preflight")
+            target.apply_maps(plan, dry_run=False)
+            if busy(target.airflow_state()) or gate("hold")["pending_dispatches"]:
+                raise ValueError("New work appeared before Helm activation")
+        except Exception:
+            gate("resume")
+            checkpoint("aborted-before-upgrade")
+            raise
+
+        # Unknown or failed cutover leaves the gate held for specific recovery.
+        checkpoint("upgrading")
+        target.upgrade(proposed)
+        if objects(target.manifest()) != objects(candidate):
+            raise ValueError("Live Helm release differs from its verified render")
+        target.verify(plan)
+        checkpoint("verified")
+        gate("resume")
+        checkpoint("open")
+        return receipt
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stage", choices=STAGES)
+    parser.add_argument("--kubeconfig", required=True, type=Path)
+    parser.add_argument("--helm", default="helm")
+    parser.add_argument("--inspect", action="store_true")
+    parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--chart", type=Path)
+    parser.add_argument("--post-renderer", type=Path)
+    parser.add_argument("--tag")
+    parser.add_argument("--studio-api")
+    parser.add_argument("--studio-token-file", type=Path)
+    parser.add_argument("--manifest", type=Path)
+    parser.add_argument("--configuration", type=Path)
+    parser.add_argument("--policies", type=Path)
+    parser.add_argument("--journal", type=Path)
+    parser.add_argument("--drain-timeout", type=int, default=600)
+    args = parser.parse_args()
+
+    target = GkeTarget(args.stage, args.kubeconfig, args.helm, args.chart, args.post_renderer)
+    try:
+        if args.inspect:
+            if args.apply:
+                parser.error("--inspect cannot apply a release")
+            target.guard()
+            state = target.airflow_state()
+            values = target.values()
+            result = {"target": target.namespace, "generation": values["generation"], "airflow": state}
+        else:
+            if not all((args.chart, args.tag, args.studio_api, args.studio_token_file, args.manifest,
+                        args.configuration, args.policies)) or (args.apply and not args.journal):
+                parser.error("Publication requires Git, Studio and Helm inputs; --apply also requires --journal")
+            policies = json.loads(args.policies.read_bytes())
+            if not policies or any(p["project_id"] != PROJECT for p in policies.values()):
+                raise ValueError("Only the isolated Studio release project is supported")
+            studio = Studio(args.studio_api, args.studio_token_file, PROJECT)
+            inputs = args.tag, args.manifest, args.configuration, policies
+            result = publish(target, studio, inputs, args.journal, apply=args.apply, timeout=args.drain_timeout)
+        print(canonical(result).decode(), end="")
+    except (ValueError, OSError, KeyError) as error:
+        parser.exit(1, f"{error}\n")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--retain-overlays":
+        sys.stdout.write(retain_overlays(Path(sys.argv[2]).read_text(), sys.stdin.read()))
+    else:
+        main()

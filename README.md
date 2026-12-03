@@ -1,3 +1,68 @@
 # Studio Release Lab
 
-Private repository for the GKE release rehearsal.
+Private rehearsal project for our GKE DEV → UAT → PROD workflow. PROD is a lab target using test resources. The Python workflow is a synthetic fixture. Its HTTP operation protocol is provided by the included mock server and has not been verified against live Fineract or dfbm-fbs.
+
+- `project.json` declares the sample assets and promotion order.
+- `airflow/dags/native_fineract_batch_v1.py` is a manually triggered Airflow 2.10.5 DAG. Pass `{"business_date":"YYYY-MM-DD"}`.
+- `lab/mock_service.py` implements the lab service protocol. Run it separately for each service and target. Provide each instance a target-local `LAB_TOKEN`; bind only the matching service URL and token to the task execution identity.
+- `release/manifest.py` hashes the whole Git release tree, including the dependency lock. Keep the generated manifest as separate release evidence. Target preflight checks the immutable source and records the digest of an independently supplied environment configuration. The sample environment files contain only reference names.
+
+For local verification, install `requirements.lock` under Python 3.11 and use a clean `AIRFLOW_HOME` for each case in `tests/run_airflow.py` (`success`, `failed`, `reconciled`, `retry`). For release verification, use `python release/manifest.py release-v0.1.0`; compare the result in each target with `--expected-manifest` and `--environment-config`.
+
+Read-only Git credentials and target secrets are provisioned separately. Keep all real credentials and customer source files outside this repository.
+
+For GKE preflight, `python lab/render_kubernetes.py dev` renders only the
+internal mock services. Use `uat` or `prod` for the other lab targets. Each
+fixture expects its own namespace, pre-provisioned Secrets and task Pods in
+that namespace labeled `studio-release-lab-worker=<environment>`. Operation
+receipts are in memory, so start a fresh test after a mock restart and never
+use this fixture to model durable production receipts.
+
+For GKE UAT fault tests, `python lab/render_uat_scenarios.py <uat-runtime-receipt>`
+renders four one-shot Jobs pinned to the DAG digest in a completed UAT runtime
+receipt. These Jobs use separate Airflow metadata and loopback-only mock
+services. The timeout case delays the POST response past the client's read
+deadline after persisting the operation. The manual retry case temporarily
+hides an accepted receipt, then reruns the failed task instance with the same
+Airflow run ID. The harness asserts the number of POSTs for every step.
+
+For a reviewed release, `release/studio_target.py` fetches the stage's
+preflight result from Studio and checks the exact PROD promotion approval
+before preparing a target plan. It exports immutable DAG and catalog
+ConfigMaps plus the Helm generation and orchestration overrides. The full
+release manifest must come from the approved Tag and the commit must be
+reachable from the fetched `origin/main`. Supply only environment-local
+policy, configuration and current Helm values. Keep the Studio session in
+a protected file and point the client at the authenticated Studio API.
+
+To prepare a rollback, select the historical approved Tag and repeat target
+preflight against the current Helm values. The prior source and catalog
+ConfigMap names are reproduced when the environment inputs are identical.
+The new activation gets a new generation while retaining all earlier
+immutable publications.
+
+Use `release/cutover.py` from the lab checkout for both promotion and rollback.
+It pins the GKE context, cluster identity, Studio project and execution
+namespace. `--inspect` reads Airflow runs, tasks, schedules and the live
+execution generation. A publication without `--apply` checks the approved
+Tag and reproduces the live Helm manifest before validating the candidate
+render and server-side ConfigMap dry run. The renderer retains the live DP
+Server image and Native Worker service bindings. Changes outside the intended
+publication fields stop the operation.
+
+Run `python release/cutover.py uat --help` for the required inputs. Preview the
+release first. When the target has no direct manual runs being submitted,
+repeat with `--apply --journal <new-local-file>`. Studio holds new native
+dispatches while earlier dispatches reconcile. Airflow checks active runs,
+active task instances and schedules due during the cutover window. The tool
+installs the immutable ConfigMaps, checks the live Helm manifest, and verifies
+the mounted catalog and source bytes in both Scheduler and Worker. Studio
+resumes after those checks and the read-only mock connectivity checks pass.
+Activate and manually trigger the first PROD rehearsal separately.
+
+If Helm or post-upgrade verification fails, retain the local journal and
+keep new dispatches paused. Reconcile the exact Helm revision and the
+Scheduler and Worker mounts before resuming through the Studio cutover API
+with the operation UUID from the journal and the original operator account.
+For an intentional rollback, use the older approved Tag and manifest with
+the current environment configuration.

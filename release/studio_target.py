@@ -1,0 +1,87 @@
+"""Obtain stage approval from Studio and write a verified Airflow publication plan."""
+
+import argparse
+import json
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+from manifest import canonical, preflight
+from target_bundle import build_bundle
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class Studio:
+    def __init__(self, base, token_file, project):
+        url = urlsplit(base)
+        if (url.scheme not in {"http", "https"} or url.username or url.password or url.query or url.fragment
+                or not url.hostname or (url.scheme == "http" and url.hostname not in {"localhost", "127.0.0.1", "::1"})):
+            raise ValueError("Use HTTPS or a local authenticated Studio port-forward")
+        self.base = base.rstrip("/")
+        self.opener = build_opener(NoRedirect())
+        self.token = token_file.read_text().strip()
+        if not self.token:
+            raise ValueError("Studio token file is empty")
+        self.query = "?" + urlencode({"project_id": project})
+
+    def call(self, path, data=None):
+        req = Request(self.base + "/orchestration/native-release/" + path + self.query,
+                      data=json.dumps(data).encode() if data is not None else None,
+                      headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"})
+        try:
+            with self.opener.open(req, timeout=60) as response:
+                doc = json.loads(response.read())
+        except HTTPError as error:
+            raise ValueError(f"Studio rejected {path} (HTTP {error.code})") from None
+        except (URLError, TimeoutError):
+            raise ValueError(f"Studio is unavailable for {path}") from None
+        if str(doc.get("code")) != "0":
+            raise ValueError(f"Studio rejected {path} (code {doc.get('code')})")
+        return doc["data"]
+
+
+def prepare(client, stage, tag, manifest_path, configuration, policies, current_values):
+    snapshot = preflight(tag, manifest_path, configuration)
+    if snapshot["environment"] != stage:
+        raise ValueError("Target configuration does not match the approved stage")
+    targets = client.call("targets")
+    if not targets.get(stage):
+        raise ValueError("Studio project is not bound to this environment")
+    reference = {field: snapshot[field] for field in ("tag", "commit", "manifest_sha256")}
+    verified = client.call(f"preflight/{stage}", reference)
+    if verified.get("env_id") != targets[stage]:
+        raise ValueError("Studio target changed while checking the release")
+    approved = client.call("promotion-check/prod", reference) if stage == "prod" else None
+    return build_bundle(stage, tag, manifest_path, configuration, verified, policies, current_values, approved)
+
+
+if __name__ == "__main__":
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("stage", choices=("uat", "prod"))
+    cli.add_argument("tag")
+    cli.add_argument("--studio-api", required=True)
+    cli.add_argument("--studio-token-file", required=True, type=Path)
+    cli.add_argument("--project", required=True, type=int)
+    cli.add_argument("--manifest", required=True, type=Path)
+    cli.add_argument("--configuration", required=True, type=Path)
+    cli.add_argument("--policies", required=True, type=Path)
+    cli.add_argument("--current-values", required=True, type=Path)
+    cli.add_argument("--output-directory", required=True, type=Path)
+    args = cli.parse_args()
+    try:
+        policies = json.loads(args.policies.read_bytes())
+        if any(policy.get("project_id") != args.project for policy in policies.values()):
+            raise ValueError("All target policies must belong to the selected Studio project")
+        plan = prepare(Studio(args.studio_api, args.studio_token_file, args.project), args.stage, args.tag,
+                       args.manifest, args.configuration, policies, json.loads(args.current_values.read_bytes()))
+        args.output_directory.mkdir(mode=0o700)
+        for name, value in (("release-plan.json", plan), ("publication.json", plan["configmaps"]),
+                            ("helm-overrides.json", plan["values_overrides"])):
+            (args.output_directory / name).write_bytes(canonical(value))
+    except (ValueError, OSError) as error:
+        cli.exit(1, f"{error}\n")
