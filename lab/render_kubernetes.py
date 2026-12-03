@@ -1,0 +1,81 @@
+"""Render one environment's in-cluster mock service fixtures."""
+
+import argparse
+import json
+from pathlib import Path
+
+PYTHON_IMAGE = "python@sha256:b1b81d67b8df73bf6067191790c233ef9e598b863fc1ccf447956138ca466d99"
+
+
+def resources(environment):
+    namespace = f"studio-release-lab-{environment}"
+    source = Path(__file__).with_name("mock_service.py").read_text()
+    yield {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": "mock-service", "namespace": namespace},
+        "data": {"mock_service.py": source},
+    }
+    for service in ("fineract", "dfbm"):
+        name = f"release-lab-{service}"
+        meta = {"name": name, "namespace": namespace}
+        labels = {"app": name}
+        yield {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": meta,
+            "spec": {
+                "replicas": 1,
+                "strategy": {"type": "Recreate"},
+                "selector": {"matchLabels": labels},
+                "template": {
+                    "metadata": {"labels": labels},
+                    "spec": {
+                        "automountServiceAccountToken": False,
+                        "securityContext": {"runAsNonRoot": True, "runAsUser": 65532, "seccompProfile": {"type": "RuntimeDefault"}},
+                        "containers": [{
+                            "name": "mock",
+                            "image": PYTHON_IMAGE,
+                            "command": ["python", "-B", "/app/mock_service.py"],
+                            "ports": [{"name": "http", "containerPort": 8080}],
+                            "env": [{"name": "LAB_TOKEN", "valueFrom": {"secretKeyRef": {"name": name, "key": "token"}}}],
+                            "readinessProbe": {"tcpSocket": {"port": "http"}},
+                            "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]}},
+                            "resources": {
+                                "requests": {"cpu": "100m", "memory": "128Mi"},
+                                "limits": {"cpu": "250m", "memory": "256Mi"},
+                            },
+                            "volumeMounts": [{"name": "code", "mountPath": "/app", "readOnly": True}],
+                        }],
+                        "volumes": [{"name": "code", "configMap": {"name": "mock-service"}}],
+                    },
+                },
+            },
+        }
+        yield {
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": meta,
+            "spec": {"selector": labels, "ports": [{"port": 8080, "targetPort": "http"}]},
+        }
+        yield {
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "NetworkPolicy",
+            "metadata": meta,
+            "spec": {
+                "podSelector": {"matchLabels": labels},
+                "policyTypes": ["Ingress", "Egress"],
+                "ingress": [{
+                    "from": [{"podSelector": {"matchLabels": {"studio-release-lab-worker": environment}}}],
+                    "ports": [{"protocol": "TCP", "port": 8080}],
+                }],
+                "egress": [],
+            },
+        }
+
+
+if __name__ == "__main__":
+    arguments = argparse.ArgumentParser()
+    arguments.add_argument("environment", choices=("dev", "uat", "prod"))
+    args = arguments.parse_args()
+    print(json.dumps({"apiVersion": "v1", "kind": "List", "items": list(resources(args.environment))}, indent=2))

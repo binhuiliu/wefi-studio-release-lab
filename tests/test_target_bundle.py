@@ -1,0 +1,117 @@
+"""Exercise release rendering against real Git commits and immutable tags."""
+
+from contextlib import chdir
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import Mock, call
+from uuid import uuid4
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
+from manifest import canonical, digest, manifest
+from target_bundle import build_bundle
+from studio_target import prepare
+
+
+class TargetBundleTests(TestCase):
+    def setUp(self):
+        self.repo = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(chdir(self.repo))
+        self.git("init", "-b", "main")
+        self.dag_file = Path("airflow/dags/a.py")
+        self.dag_file.parent.mkdir(parents=True)
+        self.dag_file.write_text('DAG(dag_id="native.a")\n')
+        Path("requirements.lock").write_text("fixtures==1.0.0\n")
+        self.checkpoint("release-first")
+        self.dag_file.write_text('DAG(dag_id="native.a")\n# second release\n')
+        self.checkpoint("release-second")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.values = {"generation": 2, "orchestration": {
+            "enabled": True, "catalogConfigMap": "standby", "settingsSecret": "environment-settings",
+            "nativeClientSecret": "environment-client",
+        }}
+        self.policies = {"native.a": {"project_id": 99, "role": "Native_Fixture", "pool": "native_fixture"}}
+
+    def git(self, *args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Release Fixture", "-c", "user.email=fixture@example.invalid", *args],
+            stderr=subprocess.DEVNULL, text=True,
+        ).strip()
+
+    def checkpoint(self, tag):
+        self.git("add", ".")
+        self.git("commit", "-m", tag)
+        self.git("tag", "-a", tag, "-m", tag)
+
+    def fixture(self, stage, tag):
+        data = manifest(tag)
+        expected = Path(f"{stage}-{tag}.json")
+        expected.write_bytes(canonical(data))
+        configuration = Path(f"{stage}.json")
+        configuration.write_bytes(canonical({"environment": stage, "identity": f"release-lab-{stage}",
+                                             "fineract_secret_ref": f"{stage}-fineract",
+                                             "dfbm_secret_ref": f"{stage}-dfbm"}))
+        verified = {key: data[key] for key in ("tag", "commit")}
+        verified.update(id=str(uuid4()), stage=stage, env_id="20" if stage == "uat" else "21",
+                        manifest_sha256=digest(canonical(data)), dependency_sha256=data["files"]["requirements.lock"],
+                        dags={str(self.dag_file): "native.a"}, dag_source_sha256={"native.a": data["files"][str(self.dag_file)]})
+        promotion = {key: verified[key] for key in ("tag", "commit", "manifest_sha256", "dependency_sha256", "env_id")}
+        promotion.update(approval_id=str(uuid4()), prod_source_id=verified["id"])
+        return expected, configuration, verified, promotion
+
+    def test_rollback_to_prior_tag_reuses_the_same_immutable_bundle(self):
+        inputs = self.fixture("uat", "release-first")
+        first = build_bundle("uat", "release-first", *inputs[:3], self.policies, self.values)
+        second = build_bundle("uat", "release-second", *self.fixture("uat", "release-second")[:3],
+                              self.policies, first["values_overrides"])
+        rollback = build_bundle("uat", "release-first", *inputs[:3], self.policies, second["values_overrides"])
+        self.assertEqual(first["configmaps"], rollback["configmaps"])
+        self.assertNotEqual(first["release"]["commit"], second["release"]["commit"])
+        self.assertEqual(rollback["values_overrides"]["generation"], 5)
+        self.assertEqual(rollback["values_overrides"]["orchestration"]["settingsSecret"], "environment-settings")
+        self.assertTrue(all(item["immutable"] for item in rollback["configmaps"]["items"]))
+
+    def test_prod_approval_matches_exact_target_and_snapshot(self):
+        expected, config, verified, approved = self.fixture("prod", "release-second")
+        with self.assertRaisesRegex(ValueError, "PROD promotion check"):
+            build_bundle("prod", "release-second", expected, config, verified, self.policies, self.values)
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            build_bundle("prod", "release-second", expected, config, verified, self.policies, self.values,
+                         {**approved, "env_id": "20"})
+        prod = build_bundle("prod", "release-second", expected, config, verified, self.policies, self.values, approved)
+        uat = build_bundle("uat", "release-second", *self.fixture("uat", "release-second")[:3],
+                           self.policies, self.values)
+        for key in ("tag", "commit", "manifest_sha256", "dependency_sha256"):
+            self.assertEqual(uat["release"][key], prod["release"][key])
+        self.assertNotEqual(uat["release"]["configuration_sha256"], prod["release"]["configuration_sha256"])
+        self.assertEqual(prod["namespace"], "studio-release-lab-prod")
+
+    def test_studio_client_reads_live_prod_approval_before_emitting_a_plan(self):
+        expected, config, verified, approved = self.fixture("prod", "release-second")
+        client = Mock()
+        client.call.side_effect = [{"uat": "20", "prod": "21"}, verified, approved]
+        result = prepare(client, "prod", "release-second", expected, config, self.policies, self.values)
+        reference = {key: verified[key] for key in ("tag", "commit", "manifest_sha256")}
+        self.assertEqual(client.call.call_args_list, [
+            call("targets"), call("preflight/prod", reference), call("promotion-check/prod", reference),
+        ])
+        self.assertEqual(result["release"]["tag"], "release-second")
+
+        client.call.side_effect = [{"uat": "20", "prod": "21"}, verified, ValueError("Approval unavailable")]
+        with self.assertRaisesRegex(ValueError, "Approval unavailable"):
+            prepare(client, "prod", "release-second", expected, config, self.policies, self.values)
+
+    def test_moved_tag_and_unmerged_git_commit_are_rejected(self):
+        expected, config, verified, _ = self.fixture("uat", "release-first")
+        self.git("tag", "-f", "release-first", "HEAD")
+        with self.assertRaisesRegex(ValueError, "differs from the Git tag"):
+            build_bundle("uat", "release-first", expected, config, verified, self.policies, self.values)
+        self.git("switch", "-c", "feature/unreviewed")
+        self.dag_file.write_text('DAG(dag_id="native.a")\n# unreviewed\n')
+        self.checkpoint("release-unreviewed")
+        with self.assertRaisesRegex(ValueError, "outside the fetched integration branch"):
+            build_bundle("uat", "release-unreviewed", *self.fixture("uat", "release-unreviewed")[:3],
+                         self.policies, self.values)
