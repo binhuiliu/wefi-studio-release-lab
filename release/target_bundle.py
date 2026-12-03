@@ -99,24 +99,30 @@ def prepare_resource_binding(stage, snapshot, verified, files, plan, *, managed=
     service = resources["services"].get("fineract_api")
     if (not service or set(resources["services"]) != {"fineract_api"} or service.get("credential")
             or any(resources.get(key) for key in (
-                "read_tables", "dbt_profiles", "secrets", "variables", "execution_identity",
+                "dbt_profiles", "secrets", "variables", "execution_identity",
             ))):
         raise ValueError("The rehearsal target only supports the Fineract mock binding")
     migrations = resources.get("sql_migrations", [])
     tables = resources.get("write_tables", {})
     connections = resources.get("connections", {})
+    read_tables = resources.get("read_tables", {})
+    read_checks = resources.get("read_checks", {})
+    if read_tables and (not managed or set(read_checks) != set(read_tables)
+                        or any(status != "readable" for status in read_checks.values())):
+        raise ValueError("Rehearsal source tables require a verified read check in the approved target")
     if migrations:
         if (not managed or any(row.get("dialect") != "postgres" for row in migrations)
-                or {row["logical_target"] for row in migrations} != set(tables)
-                or {row["connection"] for row in tables.values()} != set(connections)):
+                or {row["logical_target"] for row in migrations} != set(tables)):
             raise ValueError("Rehearsal migrations require an approved managed PostgreSQL target")
-    elif tables or connections:
-        raise ValueError("Rehearsal data connections require an approved release migration")
+    elif tables:
+        raise ValueError("Rehearsal write tables require an approved release migration")
+    if {row["connection"] for row in [*tables.values(), *read_tables.values()]} != set(connections):
+        raise ValueError("The rehearsal connections must match the verified source and target tables")
     endpoint = f"http://release-lab-fineract.{execution_namespace(stage, namespace)}.svc.cluster.local:8080"
     if service["url"].rstrip("/") != endpoint:
         raise ValueError("The rehearsal credential may only be sent to this environment's mock service")
     return {"id": plan["id"], "revision": plan["config_revision"], "sha256": plan["config_sha256"],
-            "url": service["url"],
+            "url": service["url"], "read_checks": read_checks,
             "migrations": [{"id": row["id"], "definition_sha256": row["definition_sha256"]} for row in migrations]}
 
 

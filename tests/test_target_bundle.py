@@ -54,6 +54,27 @@ class TargetBundleTests(TestCase):
         self.assertEqual(binding["url"], endpoint)
         self.assertEqual(binding["revision"], plan["config_revision"])
 
+    def test_managed_source_binding_requires_the_target_read_receipt(self):
+        source = {"tag": "release-first", "commit": "a" * 40, "manifest_sha256": "b" * 64}
+        plan = {
+            **source, "stage": "uat", "env_id": "842",
+            "id": str(uuid4()), "config_revision": str(uuid4()), "config_sha256": "d" * 64,
+            "resources": {
+                "services": {"fineract_api": {
+                    "url": "http://release-lab-fineract.studio-release-lab-uat.svc.cluster.local:8080",
+                }},
+                "read_tables": {"ods.release_input": {"connection": "read_db"}},
+                "connections": {"read_db": {"connection_id": "55"}},
+                "read_checks": {"ods.release_input": "unchecked"},
+            },
+        }
+        files = {"studio/release-resources.json": "c" * 64}
+        with self.assertRaisesRegex(ValueError, "verified read check"):
+            prepare_resource_binding("uat", source, {"env_id": "842"}, files, plan, managed=True)
+        plan["resources"]["read_checks"]["ods.release_input"] = "readable"
+        binding = prepare_resource_binding("uat", source, {"env_id": "842"}, files, plan, managed=True)
+        self.assertEqual(binding["read_checks"], {"ods.release_input": "readable"})
+
     def test_separate_namespace_accepts_only_its_own_mock_endpoint(self):
         namespace = "studio-release-lab-independent-prod"
         source = {"tag": "release-first", "commit": "a" * 40, "manifest_sha256": "b" * 64}
