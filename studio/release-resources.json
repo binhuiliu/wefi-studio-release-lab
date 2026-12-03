@@ -1,6 +1,6 @@
 {
   "connections": [],
-  "dbt_profiles": [],
+  "dbt_profiles": ["release_models"],
   "default_tables": {
     "ods.lab_git_review_customer": {
       "connection": "rehearsal_db",
@@ -17,7 +17,7 @@
   },
   "execution_identity": false,
   "format": 1,
-  "read_tables": ["ods.release_input"],
+  "read_tables": ["ods.release_input", "ods.release_customer"],
   "secrets": [],
   "services": [
     "fineract_api"
@@ -114,7 +114,7 @@
       "target": "ods.lab_git_review_customer"
     }
   },
-  "variables": {},
+  "variables": {"release_label": {"type": "string", "required": true}},
   "write_tables": [
     "ods.lab_git_review_customer",
     "ods.release_customer"

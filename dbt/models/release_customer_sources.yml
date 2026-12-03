@@ -1,0 +1,6 @@
+version: 2
+sources:
+  - name: ods
+    description: Synthetic customer input bound in the target release.
+    tables:
+      - name: release_customer

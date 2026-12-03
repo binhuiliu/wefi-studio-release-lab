@@ -75,6 +75,35 @@ class TargetBundleTests(TestCase):
         binding = prepare_resource_binding("uat", source, {"env_id": "842"}, files, plan, managed=True)
         self.assertEqual(binding["read_checks"], {"ods.release_input": "readable"})
 
+    def test_dbt_profile_and_deferred_read_must_match_the_reviewed_target(self):
+        source = {"tag": "release-first", "commit": "a" * 40, "manifest_sha256": "b" * 64}
+        target = {"connection": "model_db", "table": "customer", "schema": "uat"}
+        plan = {
+            **source, "stage": "uat", "env_id": "842",
+            "id": str(uuid4()), "config_revision": str(uuid4()), "config_sha256": "d" * 64,
+            "resources": {
+                "services": {"fineract_api": {
+                    "url": "http://release-lab-fineract.studio-release-lab-uat.svc.cluster.local:8080",
+                }},
+                "connections": {"model_db": {"connection_id": "44"}},
+                "dbt_profiles": {"models": {"target": "uat", "connection": "model_db"}},
+                "studio_workflows": [{"dbt_project": {"profile": "models", "target": "uat", "connection": "model_db"}}],
+                "variables": {"region": "uat"}, "read_tables": {"ods.customer": target},
+                "write_tables": {"ods.customer": target}, "read_checks": {"ods.customer": "after_migration"},
+                "sql_migrations": [{"id": "create", "definition_sha256": "a" * 64, "action": "create_table",
+                                   "dialect": "postgres", "logical_target": "ods.customer"}],
+            },
+        }
+        files = {"studio/release-resources.json": "c" * 64}
+        binding = prepare_resource_binding("uat", source, {"env_id": "842"}, files, plan, managed=True)
+        self.assertEqual(binding["read_checks"], {"ods.customer": "after_migration"})
+        plan["resources"]["read_tables"]["ods.customer"] = {**target, "schema": "other"}
+        with self.assertRaisesRegex(ValueError, "verified read check"):
+            prepare_resource_binding("uat", source, {"env_id": "842"}, files, plan, managed=True)
+        plan["resources"]["dbt_profiles"]["models"]["target"] = "prod"
+        with self.assertRaisesRegex(ValueError, "match the managed model"):
+            prepare_resource_binding("uat", source, {"env_id": "842"}, files, plan, managed=True)
+
     def test_separate_namespace_accepts_only_its_own_mock_endpoint(self):
         namespace = "studio-release-lab-independent-prod"
         source = {"tag": "release-first", "commit": "a" * 40, "manifest_sha256": "b" * 64}
