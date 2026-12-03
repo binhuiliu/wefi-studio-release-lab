@@ -8,7 +8,7 @@ import re
 import subprocess
 from uuid import UUID
 
-from manifest import canonical, digest, git, preflight
+from manifest import canonical, digest, git, preflight, snapshot_configuration
 
 DIGEST = re.compile(r"[a-f0-9]{64}")
 DAG_ID = re.compile(r"native\.[A-Za-z0-9_.-]{1,200}")
@@ -24,8 +24,22 @@ def receipt_id(value):
         return False
 
 
-def read_snapshot(stage, tag, manifest_path, config_path, verified, promotion=None, studio_release=None):
-    snapshot = preflight(tag, manifest_path, config_path)
+def read_snapshot(stage, tag, manifest_path, config_path, verified, promotion=None, studio_release=None, package=None, *, namespace=None):
+    identity = execution_namespace(stage, namespace).removeprefix("studio-")
+    if package is None:
+        if manifest_path is None:
+            raise ValueError("A Git release requires its expected manifest")
+        snapshot = preflight(tag, manifest_path, config_path, expected_identity=identity)
+        by_tag = json.loads(manifest_path.read_bytes())
+    else:
+        if studio_release is None:
+            raise ValueError("A local release package requires a managed release approval")
+        by_tag, _ = package
+        if by_tag["tag"] != tag:
+            raise ValueError("The received package belongs to a different Tag")
+        if manifest_path is not None and manifest_path.read_bytes() != canonical(by_tag):
+            raise ValueError("The expected manifest differs from the received package")
+        snapshot = snapshot_configuration(by_tag, config_path, expected_identity=identity)
     if stage not in {"uat", "prod"} or snapshot["environment"] != stage:
         raise ValueError("Target configuration does not match the requested stage")
     if not receipt_id(verified.get("id")) or verified.get("stage") != stage:
@@ -33,13 +47,12 @@ def read_snapshot(stage, tag, manifest_path, config_path, verified, promotion=No
     for field in ("tag", "commit", "manifest_sha256"):
         if snapshot[field] != verified.get(field):
             raise ValueError("Studio preflight did not verify this exact release")
-    by_tag = json.loads(manifest_path.read_bytes())
     dependency = by_tag["files"].get("requirements.lock")
     if not DIGEST.fullmatch(dependency or "") or dependency != verified.get("dependency_sha256"):
         raise ValueError("Studio preflight did not verify the dependency lock")
     if not re.fullmatch(r"[1-9][0-9]{0,18}", verified.get("env_id") or ""):
         raise ValueError("A positive Studio environment ID is required")
-    if subprocess.run(["git", "merge-base", "--is-ancestor", snapshot["commit"], "refs/remotes/origin/main"],
+    if package is None and subprocess.run(["git", "merge-base", "--is-ancestor", snapshot["commit"], "refs/remotes/origin/main"],
                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode:
         raise ValueError("Release commit is outside the fetched integration branch")
     if stage == "prod" and studio_release is None:
@@ -64,7 +77,14 @@ def read_dag(source, path, expected_id):
     return source.decode("utf-8")
 
 
-def prepare_resource_binding(stage, snapshot, verified, files, plan, *, managed=False):
+def execution_namespace(stage, namespace=None):
+    selected = namespace or f"studio-release-lab-{stage}"
+    if not re.fullmatch(r"studio-release-lab-(?:[a-z0-9]+-)*" + stage, selected) or len(selected) > 63:
+        raise ValueError("Expected an isolated GKE rehearsal namespace for this stage")
+    return selected
+
+
+def prepare_resource_binding(stage, snapshot, verified, files, plan, *, managed=False, namespace=None):
     if "studio/release-resources.json" not in files:
         if plan is not None:
             raise ValueError("An undeclared release cannot use a resource plan")
@@ -79,32 +99,40 @@ def prepare_resource_binding(stage, snapshot, verified, files, plan, *, managed=
     service = resources["services"].get("fineract_api")
     if (not service or set(resources["services"]) != {"fineract_api"} or service.get("credential")
             or any(resources.get(key) for key in (
-                "read_tables", "dbt_profiles", "secrets", "variables", "execution_identity",
+                "dbt_profiles", "secrets", "variables", "execution_identity",
             ))):
         raise ValueError("The rehearsal target only supports the Fineract mock binding")
     migrations = resources.get("sql_migrations", [])
     tables = resources.get("write_tables", {})
     connections = resources.get("connections", {})
+    read_tables = resources.get("read_tables", {})
+    read_checks = resources.get("read_checks", {})
+    if read_tables and (not managed or set(read_checks) != set(read_tables)
+                        or any(status != "readable" for status in read_checks.values())):
+        raise ValueError("Rehearsal source tables require a verified read check in the approved target")
     if migrations:
         if (not managed or any(row.get("dialect") != "postgres" for row in migrations)
-                or {row["logical_target"] for row in migrations} != set(tables)
-                or {row["connection"] for row in tables.values()} != set(connections)):
+                or {row["logical_target"] for row in migrations} != set(tables)):
             raise ValueError("Rehearsal migrations require an approved managed PostgreSQL target")
-    elif tables or connections:
-        raise ValueError("Rehearsal data connections require an approved release migration")
-    endpoint = f"http://release-lab-fineract.studio-release-lab-{stage}.svc.cluster.local:8080"
+    elif tables:
+        raise ValueError("Rehearsal write tables require an approved release migration")
+    if {row["connection"] for row in [*tables.values(), *read_tables.values()]} != set(connections):
+        raise ValueError("The rehearsal connections must match the verified source and target tables")
+    endpoint = f"http://release-lab-fineract.{execution_namespace(stage, namespace)}.svc.cluster.local:8080"
     if service["url"].rstrip("/") != endpoint:
         raise ValueError("The rehearsal credential may only be sent to this environment's mock service")
     return {"id": plan["id"], "revision": plan["config_revision"], "sha256": plan["config_sha256"],
-            "url": service["url"],
+            "url": service["url"], "read_checks": read_checks,
             "migrations": [{"id": row["id"], "definition_sha256": row["definition_sha256"]} for row in migrations]}
 
 
 def build_bundle(stage, tag, manifest_path, config_path, verified, policies, current_values,
-                 promotion=None, resource_plan=None, studio_release=None):
-    snapshot, files = read_snapshot(stage, tag, manifest_path, config_path, verified, promotion, studio_release)
-    binding = prepare_resource_binding(stage, snapshot, verified, files, resource_plan, managed=studio_release is not None)
-    namespace = f"studio-release-lab-{stage}"
+                 promotion=None, resource_plan=None, studio_release=None, package=None, *, namespace=None):
+    namespace = execution_namespace(stage, namespace)
+    snapshot, files = read_snapshot(stage, tag, manifest_path, config_path, verified, promotion, studio_release,
+                                    package, namespace=namespace)
+    binding = prepare_resource_binding(stage, snapshot, verified, files, resource_plan,
+                                       managed=studio_release is not None, namespace=namespace)
     existing = current_values.get("orchestration") or {}
     if not existing.get("enabled") or not existing.get("settingsSecret") or not existing.get("nativeClientSecret"):
         raise ValueError("Prepare the isolated target's native execution runtime first")
@@ -140,7 +168,7 @@ def build_bundle(stage, tag, manifest_path, config_path, verified, policies, cur
         if not match or match[1] in sources:
             raise ValueError("Each native DAG must use a distinct Python file under airflow/dags")
         filename = match[1]
-        source = git("show", f"{snapshot['commit']}:{path}")
+        source = git("show", f"{snapshot['commit']}:{path}") if package is None else package[1].get(path, b"")
         if digest(source) != files.get(path) or digest(source) != dag_digests.get(dag_id):
             raise ValueError(f"Source digest changed for {path}")
         sources[filename] = read_dag(source, path, dag_id)

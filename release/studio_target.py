@@ -1,14 +1,17 @@
 """Obtain stage approval from Studio and write a verified Airflow publication plan."""
 
 import argparse
+import io
 import json
+import re
+import zipfile
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from manifest import canonical, preflight
-from target_bundle import build_bundle, receipt_id
+from manifest import canonical, digest, preflight
+from target_bundle import build_bundle, execution_namespace, receipt_id
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -45,15 +48,49 @@ class Studio:
             raise ValueError(f"Studio rejected {path} (code {doc.get('code')})")
         return doc["data"]
 
+    def target_package(self, request_id, env_id):
+        route = f"requests/{request_id}/targets/{env_id}/package"
+        req = Request(self.base + "/orchestration/release-flow/" + route + self.query,
+                      headers={"Authorization": f"Bearer {self.token}", "Accept": "application/zip"})
+        try:
+            with self.opener.open(req, timeout=60) as response:
+                data = response.read(36 * 1024 * 1024 + 1)
+                return data, response.headers["X-Release-Package-SHA256"]
+        except HTTPError as error:
+            raise ValueError(f"Studio rejected the target package (HTTP {error.code})") from None
+        except (URLError, TimeoutError):
+            raise ValueError("The target package is unavailable") from None
 
-def prepare(client, stage, tag, manifest_path, configuration, policies, current_values, *, workflow=None):
-    snapshot = preflight(tag, manifest_path, configuration)
-    if snapshot["environment"] != stage:
-        raise ValueError("Target configuration does not match the approved stage")
+
+def read_target_package(payload, sha256, release):
+    if not re.fullmatch(r"[0-9a-f]{64}", sha256 or "") or len(payload) > 36 * 1024 * 1024 or digest(payload) != sha256:
+        raise ValueError("Target package checksum does not match")
+    try:
+        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+            entries = archive.infolist()
+            sizes = {entry.filename: entry.file_size for entry in entries}
+            if len(sizes) != len(entries) or len(entries) > 4098 or sum(sizes.values()) > 34 * 1024 * 1024:
+                raise ValueError("Invalid target package inventory")
+            raw = archive.read("manifest.json")
+            manifest = json.loads(raw)
+            if (raw != canonical(manifest) or digest(raw) != release["manifest_sha256"]
+                    or manifest["tag"] != release["tag"] or manifest["commit"] != release["commit"]):
+                raise ValueError("The target package does not match the approved release")
+            files = manifest["files"]
+            if set(sizes) != {"manifest.json", "manifest.ed25519", *(f"project/{name}" for name in files)}:
+                raise ValueError("The target package is missing an approved file or contains extra files")
+            sources = {name: archive.read(f"project/{name}") for name in files}
+            if any(digest(content) != files[name] for name, content in sources.items()):
+                raise ValueError("A target package file does not match its approved digest")
+    except (zipfile.BadZipFile, KeyError, UnicodeError, NotImplementedError, RuntimeError):
+        raise ValueError("Cannot read the approved target package") from None
+    return manifest, sources
+
+
+def prepare(client, stage, tag, manifest_path, configuration, policies, current_values, *, workflow=None, namespace=None):
     targets = client.call("targets")
     if not targets.get(stage):
         raise ValueError("Studio project is not bound to this environment")
-    reference = {field: snapshot[field] for field in ("tag", "commit", "manifest_sha256")}
     if workflow:
         request_id, operation = workflow
         if not receipt_id(request_id) or not receipt_id(operation):
@@ -73,8 +110,19 @@ def prepare(client, stage, tag, manifest_path, configuration, policies, current_
         if resource_plan["stage"] != stage:
             # The destination binding was verified by ID. The local adapter uses its configured environment name.
             resource_plan = {**resource_plan, "stage": stage}
+        channel = next(row["channel"] for row in request["flow"]["transitions"] if row["target"] == stage_key)
+        package = None
+        if channel in {"offline", "object_storage"}:
+            package = read_target_package(*client.target_package(request_id, targets[stage]), request["release"])
         return build_bundle(stage, tag, manifest_path, configuration, verified, policies, current_values,
-                            resource_plan=resource_plan, studio_release=provenance)
+                            resource_plan=resource_plan, studio_release=provenance, package=package, namespace=namespace)
+    if manifest_path is None:
+        raise ValueError("A Git release requires its expected manifest")
+    snapshot = preflight(tag, manifest_path, configuration,
+                         expected_identity=execution_namespace(stage, namespace).removeprefix("studio-"))
+    if snapshot["environment"] != stage:
+        raise ValueError("Target configuration does not match the approved stage")
+    reference = {field: snapshot[field] for field in ("tag", "commit", "manifest_sha256")}
     verified = client.call(f"preflight/{stage}", reference)
     if verified.get("env_id") != targets[stage]:
         raise ValueError("Studio target changed while checking the release")
@@ -83,7 +131,7 @@ def prepare(client, stage, tag, manifest_path, configuration, policies, current_
     resource_plan = (
         client.call(f"resource-plan/{stage}", reference) if "studio/release-resources.json" in files else None
     )
-    return build_bundle(stage, tag, manifest_path, configuration, verified, policies, current_values, approved, resource_plan)
+    return build_bundle(stage, tag, manifest_path, configuration, verified, policies, current_values, approved, resource_plan, namespace=namespace)
 
 
 if __name__ == "__main__":

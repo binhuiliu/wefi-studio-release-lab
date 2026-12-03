@@ -1,14 +1,16 @@
 """Exercise release rendering against real Git commits and immutable tags."""
 
 from contextlib import chdir
+import io
 import json
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 from uuid import uuid4
+import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
 from manifest import canonical, digest, manifest
@@ -51,6 +53,55 @@ class TargetBundleTests(TestCase):
         binding = prepare_resource_binding("uat", source, verified, files, plan)
         self.assertEqual(binding["url"], endpoint)
         self.assertEqual(binding["revision"], plan["config_revision"])
+
+    def test_managed_source_binding_requires_the_target_read_receipt(self):
+        source = {"tag": "release-first", "commit": "a" * 40, "manifest_sha256": "b" * 64}
+        plan = {
+            **source, "stage": "uat", "env_id": "842",
+            "id": str(uuid4()), "config_revision": str(uuid4()), "config_sha256": "d" * 64,
+            "resources": {
+                "services": {"fineract_api": {
+                    "url": "http://release-lab-fineract.studio-release-lab-uat.svc.cluster.local:8080",
+                }},
+                "read_tables": {"ods.release_input": {"connection": "read_db"}},
+                "connections": {"read_db": {"connection_id": "55"}},
+                "read_checks": {"ods.release_input": "unchecked"},
+            },
+        }
+        files = {"studio/release-resources.json": "c" * 64}
+        with self.assertRaisesRegex(ValueError, "verified read check"):
+            prepare_resource_binding("uat", source, {"env_id": "842"}, files, plan, managed=True)
+        plan["resources"]["read_checks"]["ods.release_input"] = "readable"
+        binding = prepare_resource_binding("uat", source, {"env_id": "842"}, files, plan, managed=True)
+        self.assertEqual(binding["read_checks"], {"ods.release_input": "readable"})
+
+    def test_separate_namespace_accepts_only_its_own_mock_endpoint(self):
+        namespace = "studio-release-lab-independent-prod"
+        source = {"tag": "release-first", "commit": "a" * 40, "manifest_sha256": "b" * 64}
+        verified = {"env_id": "842"}
+        endpoint = f"http://release-lab-fineract.{namespace}.svc.cluster.local:8080"
+        plan = {
+            **source, "stage": "prod", "env_id": "842", "id": str(uuid4()),
+            "config_revision": str(uuid4()), "config_sha256": "d" * 64,
+            "resources": {"services": {"fineract_api": {"url": endpoint, "credential": None}}},
+        }
+        files = {"studio/release-resources.json": "c" * 64}
+        self.assertEqual(prepare_resource_binding("prod", source, verified, files, plan, namespace=namespace)["url"], endpoint)
+        with self.assertRaisesRegex(ValueError, "only be sent"):
+            prepare_resource_binding("prod", source, verified, files, plan)
+
+    def test_publication_configuration_identity_matches_independent_namespace(self):
+        namespace = "studio-release-lab-independent-uat"
+        manifest, config, verified, _ = self.fixture("uat", "release-first")
+        profile = json.loads(config.read_bytes())
+        profile["identity"] = "release-lab-independent-uat"
+        config.write_bytes(canonical(profile))
+        bundle = build_bundle("uat", "release-first", manifest, config, verified, self.policies, self.values,
+                              namespace=namespace)
+        self.assertEqual(bundle["namespace"], namespace)
+        self.assertTrue(all(x["metadata"]["namespace"] == namespace for x in bundle["configmaps"]["items"]))
+        with self.assertRaisesRegex(ValueError, "Invalid environment identity"):
+            build_bundle("uat", "release-first", manifest, config, verified, self.policies, self.values)
 
     def git(self, *args):
         return subprocess.check_output(
@@ -151,12 +202,31 @@ class TargetBundleTests(TestCase):
         receipt = {"id": request_id, "release": {
             key: verified[key] for key in ("tag", "commit", "manifest_sha256", "dependency_sha256")
         }, "stages": {"production": {"resource_plan_id": plan_id, "approved_by": "fixture-admin",
-                                     "dag_source_sha256": verified["dag_source_sha256"]}}}
+                                     "dag_source_sha256": verified["dag_source_sha256"]}},
+                   "flow": {"transitions": [{"target": "production", "channel": "git"}]}}
         reply = {"request": receipt, "resource_plan": plan, "dags": verified["dags"]}
         client = Mock()
         client.call.side_effect = [{"prod": "21"}, reply]
         bundle = prepare(client, "prod", "release-managed", expected, config, self.policies, self.values,
                          workflow=(request_id, operation))
+        artifact = io.BytesIO()
+        recorded = json.loads(expected.read_bytes())
+        with zipfile.ZipFile(artifact, "w") as archive:
+            archive.writestr("manifest.json", expected.read_bytes())
+            archive.writestr("manifest.ed25519", b"verified by Studio")
+            for filename in recorded["files"]:
+                archive.writestr("project/" + filename, Path(filename).read_bytes())
+        archive_bytes = artifact.getvalue()
+        client.target_package.return_value = archive_bytes, digest(archive_bytes)
+        receipt["flow"]["transitions"][0]["channel"] = "offline"
+        client.call.side_effect = [{"prod": "21"}, reply]
+        with patch("manifest.git", side_effect=AssertionError("Unexpected Git lookup")), \
+                patch("target_bundle.git", side_effect=AssertionError("Unexpected Git source lookup")), \
+                patch("target_bundle.subprocess.run", side_effect=AssertionError("Unexpected Git ancestry lookup")):
+            offline = prepare(client, "prod", "release-managed", None, config, self.policies, self.values,
+                              workflow=(request_id, operation))
+        self.assertEqual(offline, bundle)
+        client.target_package.assert_called_once_with(request_id, "21")
         provenance = {"request_id": request_id, "resource_plan_id": plan_id, "operation": operation}
         self.assertEqual(bundle["release"]["studio_release"], provenance)
         catalog = json.loads(bundle["configmaps"]["items"][0]["data"]["catalog.json"])

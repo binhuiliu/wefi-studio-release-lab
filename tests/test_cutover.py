@@ -10,10 +10,46 @@ from unittest.mock import Mock, patch
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
-from cutover import mounted_matches, objects, publish, retain_overlays
+from cutover import CLUSTER_UID, PROJECT, STAGES, GkeTarget, mounted_matches, objects, publish, retain_overlays
+
+
+class TargetBindingTests(TestCase):
+    def test_independent_runner_requires_the_matching_cluster_namespace_binding(self):
+        target = GkeTarget("prod", "kubeconfig", "helm", "chart", project_id=107, environment_id="81",
+                           namespace="studio-release-lab-independent-prod")
+        labels = {"studio-release-lab": "prod"}
+        with patch.object(target, "run") as run:
+            def observed():
+                run.side_effect = [CLUSTER_UID, json.dumps({"metadata": {"labels": labels}})]
+
+            observed()
+            with self.assertRaisesRegex(ValueError, "another Studio project"):
+                target.guard()
+            labels.update({"studio-release-lab-project": "107", "studio-release-lab-environment": "81"})
+            observed()
+            target.guard()
+            self.assertEqual(run.call_args.args[3], "studio-release-lab-independent-prod")
+
+            former_target = GkeTarget("prod", "kubeconfig", "helm", "chart", project_id=PROJECT)
+            with patch.object(former_target, "run",
+                              side_effect=[CLUSTER_UID, json.dumps({"metadata": {"labels": labels}})]):
+                with self.assertRaisesRegex(ValueError, "another Studio project"):
+                    former_target.guard()
 
 
 class RuntimeOverlayTests(TestCase):
+    def test_preview_and_apply_can_reuse_the_same_target_without_a_stale_renderer(self):
+        target = GkeTarget("uat", "kubeconfig", "helm", "chart")
+        with TemporaryDirectory() as preview:
+            target.retain_current_overlays("preview", Path(preview))
+            old_renderer = Path(target.renderer[1])
+            self.assertTrue(old_renderer.exists())
+        with TemporaryDirectory() as apply:
+            target.retain_current_overlays("apply", Path(apply))
+            self.assertNotEqual(Path(target.renderer[1]), old_renderer)
+            self.assertTrue(Path(target.renderer[1]).exists())
+            self.assertEqual((Path(apply) / "active.yaml").read_text(), "apply")
+
     def test_cutover_preserves_reviewed_scheduler_worker_and_dp_images(self):
         def manifest(tag):
             def workload(name, containers):
@@ -36,6 +72,8 @@ class RuntimeOverlayTests(TestCase):
         self.assertEqual([c["image"] for c in containers], [
             "agent:chart", "dp-server:active", "scheduler:active", "worker:active",
         ])
+        native = merged["StatefulSet", "studio-execution-native-worker"]["spec"]["template"]["spec"]["containers"]
+        self.assertEqual([c["image"] for c in native], ["native:active"])
 from manifest import digest
 
 
@@ -50,7 +88,7 @@ class CutoverTests(TestCase):
         self.assertFalse(mounted_matches(actual, expected))
 
     def setUp(self):
-        self.target = Mock(stage="uat")
+        self.target = Mock(stage="uat", environment_id=STAGES["uat"])
         self.target.manifest.side_effect = ["baseline", "baseline", "candidate"]
         self.target.values.return_value = {"generation": 3}
         self.target.render.side_effect = ["baseline", "candidate"]
@@ -114,10 +152,14 @@ class CutoverTests(TestCase):
         self.assertTrue(all(call.args[0].endswith("/hold") for call in self.studio.call.call_args_list))
 
     def test_migration_waits_for_the_target_receipt_before_helm(self):
+        self.target.environment_id = "12345"
+        for item in self.plan["configmaps"]["items"]:
+            item["metadata"]["labels"]["studio.datastrato.com/environment-id"] = "12345"
         migration = {"id": "create_customer", "definition_sha256": "a" * 64}
         self.plan["resource_binding"] = {"id": "plan", "revision": "config", "migrations": [migration]}
         calls = []
         def respond(path, data, **_):
+            self.assertTrue(path.startswith("requests/request/targets/12345/"), path)
             action = path.rsplit("/", 1)[-1]
             calls.append(action)
             if action == "migrate":

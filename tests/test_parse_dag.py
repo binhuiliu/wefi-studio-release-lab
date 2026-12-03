@@ -13,7 +13,7 @@ class ParseDagTests(unittest.TestCase):
         graphs = read_graphs(ROOT / "airflow/dags/native_fineract_batch_v1.py")
         graph = graphs["native.fineract_batch"]
         stages = ("bdt_inc1", "dfbm_fbs_biz_date", "la_ecob", "la_unpa", "acc_rbal", "jrnl_agg")
-        chain = ["get_business_date"] + [
+        chain = ["get_business_date", "read_release_input"] + [
             f"{stage}.{step}" for stage in stages for step in ("trigger", "wait")
         ]
         self.assertEqual({task["id"] for task in graph["tasks"]}, set(chain))
