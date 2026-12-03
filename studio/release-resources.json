@@ -2,6 +2,10 @@
   "connections": [],
   "dbt_profiles": [],
   "default_tables": {
+    "ods.release_input": {
+      "connection": "rehearsal_read_db",
+      "table": "release_input"
+    },
     "ods.release_customer": {
       "connection": "rehearsal_db",
       "table": "release_customer"
@@ -9,7 +13,7 @@
   },
   "execution_identity": false,
   "format": 1,
-  "read_tables": [],
+  "read_tables": ["ods.release_input"],
   "secrets": [],
   "services": [
     "fineract_api"
