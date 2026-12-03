@@ -247,8 +247,11 @@ def expected_changes(previous, candidate, current_values, plan):
 
 
 class GkeTarget:
-    def __init__(self, stage, kubeconfig, helm, chart, post_renderer=None):
+    def __init__(self, stage, kubeconfig, helm, chart, post_renderer=None, *, project_id=PROJECT, environment_id=None):
         self.stage = stage
+        self.project_id = project_id
+        self.environment_id = environment_id or STAGES[stage]
+        self.custom_binding = (self.project_id, self.environment_id) != (PROJECT, STAGES[stage])
         self.namespace = f"studio-release-lab-{stage}"
         self.kube = ["kubectl", "--kubeconfig", str(kubeconfig), "--context", CONTEXT]
         self.helm = [str(helm), "--kubeconfig", str(kubeconfig), "--kube-context", CONTEXT, "-n", self.namespace]
@@ -284,8 +287,12 @@ class GkeTarget:
     def guard(self):
         cluster = self.run(self.kube, "get", "ns", "kube-system", "-o", "jsonpath={.metadata.uid}")
         doc = json.loads(self.run(self.kube, "get", "ns", self.namespace, "-o", "json"))
-        if cluster != CLUSTER_UID or doc["metadata"]["labels"].get("studio-release-lab") != self.stage:
+        labels = doc["metadata"].get("labels", {})
+        if cluster != CLUSTER_UID or labels.get("studio-release-lab") != self.stage:
             raise ValueError("Unexpected GKE cluster or lab namespace")
+        binding = (labels.get("studio-release-lab-project"), labels.get("studio-release-lab-environment"))
+        if (self.custom_binding or any(binding)) and binding != (str(self.project_id), self.environment_id):
+            raise ValueError("The GKE lab namespace is bound to another Studio project or environment")
 
     def manifest(self):
         return self.run(self.helm, "get", "manifest", self.namespace)
@@ -359,7 +366,7 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         workflow = {"workflow": (release_request_id, operation)} if release_request_id else {}
         plan = prepare(studio, target.stage, *inputs, values, **workflow)
         if {item["metadata"]["labels"]["studio.datastrato.com/environment-id"] for item in plan["configmaps"]["items"]} != {
-            STAGES[target.stage]
+            target.environment_id
         }:
             raise ValueError("Studio returned a different environment binding")
         updated_values = {**values, **plan["values_overrides"]}
@@ -473,6 +480,8 @@ def main():
     parser.add_argument("--post-renderer", type=Path)
     parser.add_argument("--tag")
     parser.add_argument("--release-request-id")
+    parser.add_argument("--project-id", type=int, default=PROJECT)
+    parser.add_argument("--environment-id")
     parser.add_argument("--studio-api")
     parser.add_argument("--studio-token-file", type=Path)
     parser.add_argument("--manifest", type=Path)
@@ -482,7 +491,14 @@ def main():
     parser.add_argument("--drain-timeout", type=int, default=600)
     args = parser.parse_args()
 
-    target = GkeTarget(args.stage, args.kubeconfig, args.helm, args.chart, args.post_renderer)
+    if args.project_id <= 0 or (args.environment_id is not None and not re.fullmatch("[1-9][0-9]{0,19}", args.environment_id)):
+        parser.error("Use positive Studio project and environment IDs")
+    if args.project_id != PROJECT and not args.environment_id:
+        parser.error("An independent project requires an explicit environment ID")
+    target = GkeTarget(args.stage, args.kubeconfig, args.helm, args.chart, args.post_renderer,
+                       project_id=args.project_id, environment_id=args.environment_id)
+    if target.custom_binding and not args.inspect and not args.release_request_id:
+        parser.error("An independent target requires a received release request")
     try:
         if args.inspect:
             if args.apply:
@@ -496,9 +512,9 @@ def main():
                         args.configuration, args.policies)) or (args.apply and not args.journal):
                 parser.error("Publication requires Studio and Helm inputs; --apply also requires --journal")
             policies = json.loads(args.policies.read_bytes())
-            if not policies or any(p["project_id"] != PROJECT for p in policies.values()):
-                raise ValueError("Only the isolated Studio release project is supported")
-            studio = Studio(args.studio_api, args.studio_token_file, PROJECT)
+            if not policies or any(p["project_id"] != target.project_id for p in policies.values()):
+                raise ValueError("A native DAG policy belongs to another Studio project")
+            studio = Studio(args.studio_api, args.studio_token_file, target.project_id)
             inputs = args.tag, args.manifest, args.configuration, policies
             result = publish(target, studio, inputs, args.journal, apply=args.apply, timeout=args.drain_timeout,
                              release_request_id=args.release_request_id)
