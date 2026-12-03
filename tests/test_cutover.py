@@ -72,6 +72,8 @@ class RuntimeOverlayTests(TestCase):
         self.assertEqual([c["image"] for c in containers], [
             "agent:chart", "dp-server:active", "scheduler:active", "worker:active",
         ])
+        native = merged["StatefulSet", "studio-execution-native-worker"]["spec"]["template"]["spec"]["containers"]
+        self.assertEqual([c["image"] for c in native], ["native:active"])
 from manifest import digest
 
 

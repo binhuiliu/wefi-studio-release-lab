@@ -120,7 +120,8 @@ def retain_overlays(active_manifest, rendered_manifest, resource_overlay=None):
     for workload, name, field in (("studio-execution", "dp-server", "image"),
                                   ("studio-execution", "scheduler", "image"),
                                   ("studio-execution", "worker", "image"),
-                                  ("studio-execution-native-worker", "worker", "envFrom")):
+                                  ("studio-execution-native-worker", "worker", "envFrom"),
+                                  ("studio-execution-native-worker", "worker", "image")):
         def get_container(manifest):
             workload_spec = manifest[("StatefulSet", workload)]["spec"]["template"]["spec"]
             return next(c for c in workload_spec["containers"] if c["name"] == name)

@@ -89,6 +89,17 @@ def get_business_date():
     return value
 
 
+@task(retries=1)
+def read_release_input():
+    from recurvedata.orchestration.release_runtime import read_postgres_release_rows
+
+    result = read_postgres_release_rows("ods.release_input", ["synthetic_marker"], limit=2)
+    rows = result["rows"]
+    if len(rows) != 1 or rows[0]["synthetic_marker"] not in {"fixture-dev", "fixture-uat", "fixture-prod"}:
+        raise AirflowFailException("The synthetic release source returned unexpected input")
+    return {"marker": rows[0]["synthetic_marker"], "configuration_revision": result["configuration"]["revision"]}
+
+
 @task(retries=0)
 def start_step(step, business_date):
     run = get_current_context()["dag_run"]
@@ -121,7 +132,9 @@ with DAG(
     tags=["release-lab", "fineract", "simulation"],
 ):
     business_date = get_business_date()
-    previous_group = None
+    source_read = read_release_input()
+    business_date >> source_read
+    previous_group = source_read
     for step in JOB_STEPS:
         with TaskGroup(group_id=step) as group:
             trigger = start_step.override(task_id="trigger")(step, business_date)
