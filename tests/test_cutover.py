@@ -10,10 +10,22 @@ from unittest.mock import Mock, patch
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
-from cutover import mounted_matches, objects, publish, retain_overlays
+from cutover import GkeTarget, mounted_matches, objects, publish, retain_overlays
 
 
 class RuntimeOverlayTests(TestCase):
+    def test_preview_and_apply_can_reuse_the_same_target_without_a_stale_renderer(self):
+        target = GkeTarget("uat", "kubeconfig", "helm", "chart")
+        with TemporaryDirectory() as preview:
+            target.retain_current_overlays("preview", Path(preview))
+            old_renderer = Path(target.renderer[1])
+            self.assertTrue(old_renderer.exists())
+        with TemporaryDirectory() as apply:
+            target.retain_current_overlays("apply", Path(apply))
+            self.assertNotEqual(Path(target.renderer[1]), old_renderer)
+            self.assertTrue(Path(target.renderer[1]).exists())
+            self.assertEqual((Path(apply) / "active.yaml").read_text(), "apply")
+
     def test_cutover_preserves_reviewed_scheduler_worker_and_dp_images(self):
         def manifest(tag):
             def workload(name, containers):
