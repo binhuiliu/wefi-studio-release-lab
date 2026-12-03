@@ -10,7 +10,29 @@ from unittest.mock import Mock, patch
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
-from cutover import GkeTarget, mounted_matches, objects, publish, retain_overlays
+from cutover import CLUSTER_UID, PROJECT, STAGES, GkeTarget, mounted_matches, objects, publish, retain_overlays
+
+
+class TargetBindingTests(TestCase):
+    def test_independent_runner_requires_the_matching_cluster_namespace_binding(self):
+        target = GkeTarget("prod", "kubeconfig", "helm", "chart", project_id=107, environment_id="81")
+        labels = {"studio-release-lab": "prod"}
+        with patch.object(target, "run") as run:
+            def observed():
+                run.side_effect = [CLUSTER_UID, json.dumps({"metadata": {"labels": labels}})]
+
+            observed()
+            with self.assertRaisesRegex(ValueError, "another Studio project"):
+                target.guard()
+            labels.update({"studio-release-lab-project": "107", "studio-release-lab-environment": "81"})
+            observed()
+            target.guard()
+
+            former_target = GkeTarget("prod", "kubeconfig", "helm", "chart", project_id=PROJECT)
+            with patch.object(former_target, "run",
+                              side_effect=[CLUSTER_UID, json.dumps({"metadata": {"labels": labels}})]):
+                with self.assertRaisesRegex(ValueError, "another Studio project"):
+                    former_target.guard()
 
 
 class RuntimeOverlayTests(TestCase):
@@ -62,7 +84,7 @@ class CutoverTests(TestCase):
         self.assertFalse(mounted_matches(actual, expected))
 
     def setUp(self):
-        self.target = Mock(stage="uat")
+        self.target = Mock(stage="uat", environment_id=STAGES["uat"])
         self.target.manifest.side_effect = ["baseline", "baseline", "candidate"]
         self.target.values.return_value = {"generation": 3}
         self.target.render.side_effect = ["baseline", "candidate"]

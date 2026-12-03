@@ -50,6 +50,14 @@ render and server-side ConfigMap dry run. The renderer retains the live DP
 Server image and Native Worker service bindings. Changes outside the intended
 publication fields stop the operation.
 
+For an independent Studio control plane, pass its `--project-id`, production
+`--environment-id`, and the release request ID created by the receiving Studio.
+The runner checks the self-owned GKE cluster and requires the execution
+namespace to carry matching `studio-release-lab-project` and
+`studio-release-lab-environment` labels. Apply these labels after the execution
+namespace has been enrolled with the target Studio. The manifest returned
+during preflight must carry that environment ID.
+
 Run `python release/cutover.py uat --help` for the required inputs. Preview the
 release first. When the target has no direct manual runs being submitted,
 repeat with `--apply --journal <new-local-file>`. Studio holds new native
