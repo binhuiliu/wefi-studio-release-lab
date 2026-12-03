@@ -111,6 +111,7 @@ def step_finished(step, upstream_task, ti):
 
 with DAG(
     dag_id="native.fineract_batch",
+    description="Fineract and dfbm-fbs release rehearsal using environment-local mock services.",
     start_date=datetime(2026, 1, 1),
     schedule=None,
     catchup=False,
