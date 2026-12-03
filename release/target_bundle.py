@@ -24,11 +24,12 @@ def receipt_id(value):
         return False
 
 
-def read_snapshot(stage, tag, manifest_path, config_path, verified, promotion=None, studio_release=None, package=None):
+def read_snapshot(stage, tag, manifest_path, config_path, verified, promotion=None, studio_release=None, package=None, *, namespace=None):
+    identity = execution_namespace(stage, namespace).removeprefix("studio-")
     if package is None:
         if manifest_path is None:
             raise ValueError("A Git release requires its expected manifest")
-        snapshot = preflight(tag, manifest_path, config_path)
+        snapshot = preflight(tag, manifest_path, config_path, expected_identity=identity)
         by_tag = json.loads(manifest_path.read_bytes())
     else:
         if studio_release is None:
@@ -38,7 +39,7 @@ def read_snapshot(stage, tag, manifest_path, config_path, verified, promotion=No
             raise ValueError("The received package belongs to a different Tag")
         if manifest_path is not None and manifest_path.read_bytes() != canonical(by_tag):
             raise ValueError("The expected manifest differs from the received package")
-        snapshot = snapshot_configuration(by_tag, config_path)
+        snapshot = snapshot_configuration(by_tag, config_path, expected_identity=identity)
     if stage not in {"uat", "prod"} or snapshot["environment"] != stage:
         raise ValueError("Target configuration does not match the requested stage")
     if not receipt_id(verified.get("id")) or verified.get("stage") != stage:
@@ -121,8 +122,9 @@ def prepare_resource_binding(stage, snapshot, verified, files, plan, *, managed=
 
 def build_bundle(stage, tag, manifest_path, config_path, verified, policies, current_values,
                  promotion=None, resource_plan=None, studio_release=None, package=None, *, namespace=None):
-    snapshot, files = read_snapshot(stage, tag, manifest_path, config_path, verified, promotion, studio_release, package)
     namespace = execution_namespace(stage, namespace)
+    snapshot, files = read_snapshot(stage, tag, manifest_path, config_path, verified, promotion, studio_release,
+                                    package, namespace=namespace)
     binding = prepare_resource_binding(stage, snapshot, verified, files, resource_plan,
                                        managed=studio_release is not None, namespace=namespace)
     existing = current_values.get("orchestration") or {}

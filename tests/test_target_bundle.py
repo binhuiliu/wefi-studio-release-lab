@@ -69,6 +69,19 @@ class TargetBundleTests(TestCase):
         with self.assertRaisesRegex(ValueError, "only be sent"):
             prepare_resource_binding("prod", source, verified, files, plan)
 
+    def test_publication_configuration_identity_matches_independent_namespace(self):
+        namespace = "studio-release-lab-independent-uat"
+        manifest, config, verified, _ = self.fixture("uat", "release-first")
+        profile = json.loads(config.read_bytes())
+        profile["identity"] = "release-lab-independent-uat"
+        config.write_bytes(canonical(profile))
+        bundle = build_bundle("uat", "release-first", manifest, config, verified, self.policies, self.values,
+                              namespace=namespace)
+        self.assertEqual(bundle["namespace"], namespace)
+        self.assertTrue(all(x["metadata"]["namespace"] == namespace for x in bundle["configmaps"]["items"]))
+        with self.assertRaisesRegex(ValueError, "Invalid environment identity"):
+            build_bundle("uat", "release-first", manifest, config, verified, self.policies, self.values)
+
     def git(self, *args):
         return subprocess.check_output(
             ["git", "-c", "user.name=Release Fixture", "-c", "user.email=fixture@example.invalid", *args],

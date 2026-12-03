@@ -11,7 +11,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from manifest import canonical, digest, preflight
-from target_bundle import build_bundle, receipt_id
+from target_bundle import build_bundle, execution_namespace, receipt_id
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -118,7 +118,8 @@ def prepare(client, stage, tag, manifest_path, configuration, policies, current_
                             resource_plan=resource_plan, studio_release=provenance, package=package, namespace=namespace)
     if manifest_path is None:
         raise ValueError("A Git release requires its expected manifest")
-    snapshot = preflight(tag, manifest_path, configuration)
+    snapshot = preflight(tag, manifest_path, configuration,
+                         expected_identity=execution_namespace(stage, namespace).removeprefix("studio-"))
     if snapshot["environment"] != stage:
         raise ValueError("Target configuration does not match the approved stage")
     reference = {field: snapshot[field] for field in ("tag", "commit", "manifest_sha256")}
