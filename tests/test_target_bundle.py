@@ -12,7 +12,7 @@ from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
 from manifest import canonical, digest, manifest
-from target_bundle import build_bundle
+from target_bundle import build_bundle, prepare_resource_binding
 from studio_target import prepare
 
 
@@ -34,6 +34,23 @@ class TargetBundleTests(TestCase):
             "nativeClientSecret": "environment-client",
         }}
         self.policies = {"native.a": {"project_id": 99, "role": "Native_Fixture", "pool": "native_fixture"}}
+
+    def test_resource_binding_rejects_cross_environment_urls_and_pins_configuration(self):
+        source = {"tag": "release-first", "commit": "a" * 40, "manifest_sha256": "b" * 64}
+        files = {"studio/release-resources.json": "c" * 64}
+        verified = {"env_id": "842"}
+        plan = {
+            **source, "stage": "uat", "env_id": "842",
+            "id": str(uuid4()), "config_revision": str(uuid4()), "config_sha256": "d" * 64,
+            "resources": {"services": {"fineract_api": {"url": "https://unrelated.example", "credential": None}}},
+        }
+        with self.assertRaisesRegex(ValueError, "only be sent"):
+            prepare_resource_binding("uat", source, verified, files, plan)
+        endpoint = "http://release-lab-fineract.studio-release-lab-uat.svc.cluster.local:8080"
+        plan["resources"]["services"]["fineract_api"]["url"] = endpoint
+        binding = prepare_resource_binding("uat", source, verified, files, plan)
+        self.assertEqual(binding["url"], endpoint)
+        self.assertEqual(binding["revision"], plan["config_revision"])
 
     def git(self, *args):
         return subprocess.check_output(

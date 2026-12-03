@@ -57,7 +57,11 @@ def prepare(client, stage, tag, manifest_path, configuration, policies, current_
     if verified.get("env_id") != targets[stage]:
         raise ValueError("Studio target changed while checking the release")
     approved = client.call("promotion-check/prod", reference) if stage == "prod" else None
-    return build_bundle(stage, tag, manifest_path, configuration, verified, policies, current_values, approved)
+    files = json.loads(manifest_path.read_bytes())["files"]
+    resource_plan = (
+        client.call(f"resource-plan/{stage}", reference) if "studio/release-resources.json" in files else None
+    )
+    return build_bundle(stage, tag, manifest_path, configuration, verified, policies, current_values, approved, resource_plan)
 
 
 if __name__ == "__main__":
