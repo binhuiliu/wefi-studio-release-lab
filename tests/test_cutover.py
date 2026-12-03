@@ -150,10 +150,14 @@ class CutoverTests(TestCase):
         self.assertTrue(all(call.args[0].endswith("/hold") for call in self.studio.call.call_args_list))
 
     def test_migration_waits_for_the_target_receipt_before_helm(self):
+        self.target.environment_id = "12345"
+        for item in self.plan["configmaps"]["items"]:
+            item["metadata"]["labels"]["studio.datastrato.com/environment-id"] = "12345"
         migration = {"id": "create_customer", "definition_sha256": "a" * 64}
         self.plan["resource_binding"] = {"id": "plan", "revision": "config", "migrations": [migration]}
         calls = []
         def respond(path, data, **_):
+            self.assertTrue(path.startswith("requests/request/targets/12345/"), path)
             action = path.rsplit("/", 1)[-1]
             calls.append(action)
             if action == "migrate":
