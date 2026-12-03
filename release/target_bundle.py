@@ -8,7 +8,7 @@ import re
 import subprocess
 from uuid import UUID
 
-from manifest import canonical, digest, git, preflight
+from manifest import canonical, digest, git, preflight, snapshot_configuration
 
 DIGEST = re.compile(r"[a-f0-9]{64}")
 DAG_ID = re.compile(r"native\.[A-Za-z0-9_.-]{1,200}")
@@ -24,8 +24,21 @@ def receipt_id(value):
         return False
 
 
-def read_snapshot(stage, tag, manifest_path, config_path, verified, promotion=None, studio_release=None):
-    snapshot = preflight(tag, manifest_path, config_path)
+def read_snapshot(stage, tag, manifest_path, config_path, verified, promotion=None, studio_release=None, package=None):
+    if package is None:
+        if manifest_path is None:
+            raise ValueError("A Git release requires its expected manifest")
+        snapshot = preflight(tag, manifest_path, config_path)
+        by_tag = json.loads(manifest_path.read_bytes())
+    else:
+        if studio_release is None:
+            raise ValueError("A local release package requires a managed release approval")
+        by_tag, _ = package
+        if by_tag["tag"] != tag:
+            raise ValueError("The received package belongs to a different Tag")
+        if manifest_path is not None and manifest_path.read_bytes() != canonical(by_tag):
+            raise ValueError("The expected manifest differs from the received package")
+        snapshot = snapshot_configuration(by_tag, config_path)
     if stage not in {"uat", "prod"} or snapshot["environment"] != stage:
         raise ValueError("Target configuration does not match the requested stage")
     if not receipt_id(verified.get("id")) or verified.get("stage") != stage:
@@ -33,13 +46,12 @@ def read_snapshot(stage, tag, manifest_path, config_path, verified, promotion=No
     for field in ("tag", "commit", "manifest_sha256"):
         if snapshot[field] != verified.get(field):
             raise ValueError("Studio preflight did not verify this exact release")
-    by_tag = json.loads(manifest_path.read_bytes())
     dependency = by_tag["files"].get("requirements.lock")
     if not DIGEST.fullmatch(dependency or "") or dependency != verified.get("dependency_sha256"):
         raise ValueError("Studio preflight did not verify the dependency lock")
     if not re.fullmatch(r"[1-9][0-9]{0,18}", verified.get("env_id") or ""):
         raise ValueError("A positive Studio environment ID is required")
-    if subprocess.run(["git", "merge-base", "--is-ancestor", snapshot["commit"], "refs/remotes/origin/main"],
+    if package is None and subprocess.run(["git", "merge-base", "--is-ancestor", snapshot["commit"], "refs/remotes/origin/main"],
                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode:
         raise ValueError("Release commit is outside the fetched integration branch")
     if stage == "prod" and studio_release is None:
@@ -101,8 +113,8 @@ def prepare_resource_binding(stage, snapshot, verified, files, plan, *, managed=
 
 
 def build_bundle(stage, tag, manifest_path, config_path, verified, policies, current_values,
-                 promotion=None, resource_plan=None, studio_release=None):
-    snapshot, files = read_snapshot(stage, tag, manifest_path, config_path, verified, promotion, studio_release)
+                 promotion=None, resource_plan=None, studio_release=None, package=None):
+    snapshot, files = read_snapshot(stage, tag, manifest_path, config_path, verified, promotion, studio_release, package)
     binding = prepare_resource_binding(stage, snapshot, verified, files, resource_plan, managed=studio_release is not None)
     namespace = f"studio-release-lab-{stage}"
     existing = current_values.get("orchestration") or {}
@@ -140,7 +152,7 @@ def build_bundle(stage, tag, manifest_path, config_path, verified, policies, cur
         if not match or match[1] in sources:
             raise ValueError("Each native DAG must use a distinct Python file under airflow/dags")
         filename = match[1]
-        source = git("show", f"{snapshot['commit']}:{path}")
+        source = git("show", f"{snapshot['commit']}:{path}") if package is None else package[1].get(path, b"")
         if digest(source) != files.get(path) or digest(source) != dag_digests.get(dag_id):
             raise ValueError(f"Source digest changed for {path}")
         sources[filename] = read_dag(source, path, dag_id)

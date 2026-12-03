@@ -40,6 +40,10 @@ def preflight(tag, expected_manifest, config_path):
     actual = manifest(tag)
     if expected_manifest.read_bytes() != canonical(actual):
         raise ValueError("Expected manifest differs from the Git tag")
+    return snapshot_configuration(actual, config_path)
+
+
+def snapshot_configuration(actual, config_path):
     config = json.loads(config_path.read_bytes())
     required = {"environment", "identity", "fineract_secret_ref", "dfbm_secret_ref"}
     environment = config.get("environment")
