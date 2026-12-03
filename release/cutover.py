@@ -117,6 +117,15 @@ def busy(state):
     return state["active_runs"] or state["active_tasks"] or state["scheduled_soon"]
 
 
+def mounted_matches(actual, expected):
+    if actual["catalog"] != expected["catalog"]:
+        return False
+    # A removed ConfigMap subPath mount can leave its empty placeholder on the PVC.
+    active_dags = {name: sha for name, sha in actual["dags"].items()
+                   if name in expected["dags"] or sha != digest(b"")}
+    return active_dags == expected["dags"]
+
+
 def expected_changes(previous, candidate, current_values, plan):
     old = objects(previous)
     new = objects(candidate)
@@ -278,9 +287,9 @@ class GkeTarget:
         catalog, dags = (item["data"] for item in plan["configmaps"]["items"])
         expected = {"catalog": digest(catalog["catalog.json"].encode()),
                     "dags": {name: digest(source.encode()) for name, source in dags.items()}}
-        if self.worker_python(MOUNTED_DIGESTS, scheduler=True) != expected:
+        if not mounted_matches(self.worker_python(MOUNTED_DIGESTS, scheduler=True), expected):
             raise ValueError("Scheduler files do not match the approved Tag")
-        if self.worker_python(MOUNTED_DIGESTS) != expected:
+        if not mounted_matches(self.worker_python(MOUNTED_DIGESTS), expected):
             raise ValueError("Worker files do not match the approved Tag")
         self.verify_bindings()
 

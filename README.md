@@ -1,6 +1,6 @@
 # Studio Release Lab
 
-Private rehearsal project for our GKE DEV → UAT → PROD workflow. PROD is a lab target using test resources. The Python workflow is a synthetic fixture. Its HTTP operation protocol is provided by the included mock server and has not been verified against live Fineract or dfbm-fbs.
+Public rehearsal repository for our GKE DEV → UAT → PROD workflow. PROD is a lab target using test resources. The Python workflow is a synthetic fixture. Its HTTP operation protocol is provided by the included mock server and has not been verified against live Fineract or dfbm-fbs.
 
 - `project.json` declares the sample assets and promotion order.
 - `airflow/dags/native_fineract_batch_v1.py` is a manually triggered Airflow 2.10.5 DAG. Pass `{"business_date":"YYYY-MM-DD"}`.

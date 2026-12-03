@@ -8,10 +8,20 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
-from cutover import publish
+from cutover import mounted_matches, publish
+from manifest import digest
 
 
 class CutoverTests(TestCase):
+    def test_mounted_dags_allow_only_empty_removed_subpath_placeholders(self):
+        expected = {"catalog": digest(b"catalog"), "dags": {"published.py": digest(b"published")}}
+        actual = {**expected, "dags": {**expected["dags"], "standby.py": digest(b"")}}
+        self.assertTrue(mounted_matches(actual, expected))
+        actual["dags"]["standby.py"] = digest(b"stale executable")
+        self.assertFalse(mounted_matches(actual, expected))
+        actual["dags"] = {"published.py": digest(b"")}
+        self.assertFalse(mounted_matches(actual, expected))
+
     def setUp(self):
         self.target = Mock(stage="uat")
         self.target.manifest.side_effect = ["baseline", "baseline", "candidate"]
