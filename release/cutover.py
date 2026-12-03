@@ -253,11 +253,12 @@ class GkeTarget:
         self.kube = ["kubectl", "--kubeconfig", str(kubeconfig), "--context", CONTEXT]
         self.helm = [str(helm), "--kubeconfig", str(kubeconfig), "--kube-context", CONTEXT, "-n", self.namespace]
         self.chart = str(chart)
+        self.custom_renderer = bool(post_renderer)
         self.renderer = ["--post-renderer", str(post_renderer)] if post_renderer else []
         self.resource_overlay = None
 
     def retain_current_overlays(self, manifest, directory):
-        if self.renderer:
+        if self.custom_renderer:
             return
         source = directory / "active.yaml"
         source.write_text(manifest)
