@@ -2,6 +2,10 @@
   "connections": [],
   "dbt_profiles": [],
   "default_tables": {
+    "ods.lab_git_review_customer": {
+      "connection": "rehearsal_db",
+      "table": "lab_git_review_customer"
+    },
     "ods.release_input": {
       "connection": "rehearsal_read_db",
       "table": "release_input"
