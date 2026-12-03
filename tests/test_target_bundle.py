@@ -132,3 +132,38 @@ class TargetBundleTests(TestCase):
         with self.assertRaisesRegex(ValueError, "outside the fetched integration branch"):
             build_bundle("uat", "release-unreviewed", *self.fixture("uat", "release-unreviewed")[:3],
                          self.policies, self.values)
+
+    def test_managed_publication_embeds_the_approved_operation(self):
+        Path("studio").mkdir()
+        Path("studio/release-resources.json").write_text('{"services":["fineract_api"]}')
+        self.checkpoint("release-managed")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        expected, config, verified, _ = self.fixture("prod", "release-managed")
+        request_id, operation = str(uuid4()), str(uuid4())
+        plan_id = str(uuid4())
+        plan = {
+            **{key: verified[key] for key in ("tag", "commit", "manifest_sha256", "env_id")},
+            "id": plan_id, "stage": "production", "config_revision": str(uuid4()), "config_sha256": "d" * 64,
+            "resources": {"services": {"fineract_api": {
+                "url": "http://release-lab-fineract.studio-release-lab-prod.svc.cluster.local:8080",
+            }}},
+        }
+        receipt = {"id": request_id, "release": {
+            key: verified[key] for key in ("tag", "commit", "manifest_sha256", "dependency_sha256")
+        }, "stages": {"production": {"resource_plan_id": plan_id, "approved_by": "fixture-admin",
+                                     "dag_source_sha256": verified["dag_source_sha256"]}}}
+        reply = {"request": receipt, "resource_plan": plan, "dags": verified["dags"]}
+        client = Mock()
+        client.call.side_effect = [{"prod": "21"}, reply]
+        bundle = prepare(client, "prod", "release-managed", expected, config, self.policies, self.values,
+                         workflow=(request_id, operation))
+        provenance = {"request_id": request_id, "resource_plan_id": plan_id, "operation": operation}
+        self.assertEqual(bundle["release"]["studio_release"], provenance)
+        catalog = json.loads(bundle["configmaps"]["items"][0]["data"]["catalog.json"])
+        self.assertEqual(catalog["native.a"]["release"]["studio_release"], provenance)
+        client.call.assert_called_with(f"requests/{request_id}/targets/21/preflight", {}, release_flow=True)
+        receipt["stages"]["production"].pop("approved_by")
+        client.call.side_effect = [{"prod": "21"}, reply]
+        with self.assertRaisesRegex(ValueError, "Approve the exact"):
+            prepare(client, "prod", "release-managed", expected, config, self.policies, self.values,
+                    workflow=(request_id, operation))

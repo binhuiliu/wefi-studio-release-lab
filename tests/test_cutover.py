@@ -85,3 +85,44 @@ class CutoverTests(TestCase):
         self.target.verify.assert_not_called()
         self.assertEqual(self.states()[-1], "upgrading")
         self.assertTrue(all(call.args[0].endswith("/hold") for call in self.studio.call.call_args_list))
+
+    def test_migration_waits_for_the_target_receipt_before_helm(self):
+        migration = {"id": "create_customer", "definition_sha256": "a" * 64}
+        self.plan["resource_binding"] = {"id": "plan", "revision": "config", "migrations": [migration]}
+        calls = []
+        def respond(path, data, **_):
+            action = path.rsplit("/", 1)[-1]
+            calls.append(action)
+            if action == "migrate":
+                self.target.upgrade.assert_not_called()
+                return {**data, "migrations": [{**migration, "state": "applied"}]}
+            return {**data, "state": "open" if action == "resume" else "held",
+                    "pending_dispatches": 0, "migrations_verified": "migrate" in calls}
+        self.studio.call.side_effect = respond
+        result = publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
+        self.assertEqual(result["migrations"], [{**migration, "state": "applied"}])
+        self.assertEqual(self.states(), ["acquiring", "held", "migrating", "migration-verified", "upgrading", "verified", "open"])
+
+    def test_unknown_migration_result_keeps_hold_and_reuses_same_operation(self):
+        migration = {"id": "create_customer", "definition_sha256": "b" * 64}
+        self.plan["resource_binding"] = {"id": "plan", "revision": "config", "migrations": [migration]}
+        attempts = []
+        def respond(path, data, **_):
+            action = path.rsplit("/", 1)[-1]
+            if action == "migrate":
+                attempts.append(data["operation"])
+                if len(attempts) == 1:
+                    raise ValueError("Unknown SQL execution result")
+                return {**data, "migrations": [{**migration, "state": "already_applied"}]}
+            return {**data, "state": "open" if action == "resume" else "held", "pending_dispatches": 0,
+                    "migrations_verified": len(attempts) > 1}
+        self.studio.call.side_effect = respond
+        with self.assertRaisesRegex(ValueError, "Unknown SQL execution"):
+            publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
+        self.assertEqual(self.states()[-1], "migrating")
+        self.target.upgrade.assert_not_called()
+        self.target.manifest.side_effect = ["baseline", "baseline", "candidate"]
+        self.target.render.side_effect = ["baseline", "candidate"]
+        publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
+        self.assertEqual(attempts, [attempts[0], attempts[0]])
+        self.assertEqual(self.states()[-1], "open")
