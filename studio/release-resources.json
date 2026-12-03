@@ -2,6 +2,10 @@
   "connections": [],
   "dbt_profiles": [],
   "default_tables": {
+    "ods.lab_git_review_customer": {
+      "connection": "rehearsal_db",
+      "table": "lab_git_review_customer"
+    },
     "ods.release_input": {
       "connection": "rehearsal_read_db",
       "table": "release_input"
@@ -94,10 +98,25 @@
       "depends_on": [],
       "file": "studio/migrations/create_release_customer.sql",
       "target": "ods.release_customer"
+    },
+    "lab_git_review_customer": {
+      "after": [
+        {
+          "name": "customer_id",
+          "nullable": false,
+          "type": "BIGINT"
+        }
+      ],
+      "before": [],
+      "depends_on": [],
+      "file": "studio/migrations/lab_git_review_customer.sql",
+      "risk": "standard",
+      "target": "ods.lab_git_review_customer"
     }
   },
   "variables": {},
   "write_tables": [
+    "ods.lab_git_review_customer",
     "ods.release_customer"
   ]
 }
