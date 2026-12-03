@@ -7,8 +7,35 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+import yaml
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
-from cutover import mounted_matches, publish
+from cutover import mounted_matches, objects, publish, retain_overlays
+
+
+class RuntimeOverlayTests(TestCase):
+    def test_cutover_preserves_reviewed_scheduler_worker_and_dp_images(self):
+        def manifest(tag):
+            def workload(name, containers):
+                return {
+                    "kind": "StatefulSet",
+                    "metadata": {"name": name},
+                    "spec": {"template": {"spec": {"containers": containers}}},
+                }
+
+            return yaml.safe_dump_all([
+                workload("studio-execution", [
+                    {"name": name, "image": f"{name}:{tag}"}
+                    for name in ("agent", "dp-server", "scheduler", "worker")
+                ]),
+                workload("studio-execution-native-worker", [{"name": "worker", "image": f"native:{tag}"}]),
+            ])
+
+        merged = objects(retain_overlays(manifest("active"), manifest("chart")))
+        containers = merged["StatefulSet", "studio-execution"]["spec"]["template"]["spec"]["containers"]
+        self.assertEqual([c["image"] for c in containers], [
+            "agent:chart", "dp-server:active", "scheduler:active", "worker:active",
+        ])
 from manifest import digest
 
 
