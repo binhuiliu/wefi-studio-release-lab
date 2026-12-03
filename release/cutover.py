@@ -16,6 +16,7 @@ import yaml
 
 from manifest import canonical, digest
 from studio_target import Studio, prepare
+from target_bundle import execution_namespace
 
 CONTEXT = "gke_crested-mercury-472306-u9_us-central1_wefi-autopilot-20261020"
 CLUSTER_UID = "dad6c471-ee5f-45ea-93df-4ba90c1dd99f"
@@ -247,12 +248,14 @@ def expected_changes(previous, candidate, current_values, plan):
 
 
 class GkeTarget:
-    def __init__(self, stage, kubeconfig, helm, chart, post_renderer=None, *, project_id=PROJECT, environment_id=None):
+    def __init__(self, stage, kubeconfig, helm, chart, post_renderer=None, *, project_id=PROJECT, environment_id=None, namespace=None):
         self.stage = stage
         self.project_id = project_id
         self.environment_id = environment_id or STAGES[stage]
-        self.custom_binding = (self.project_id, self.environment_id) != (PROJECT, STAGES[stage])
-        self.namespace = f"studio-release-lab-{stage}"
+        self.namespace = execution_namespace(stage, namespace)
+        self.custom_binding = (self.project_id, self.environment_id, self.namespace) != (
+            PROJECT, STAGES[stage], execution_namespace(stage),
+        )
         self.kube = ["kubectl", "--kubeconfig", str(kubeconfig), "--context", CONTEXT]
         self.helm = [str(helm), "--kubeconfig", str(kubeconfig), "--kube-context", CONTEXT, "-n", self.namespace]
         self.chart = str(chart)
@@ -364,7 +367,7 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
                 raise ValueError("Reconcile the existing release journal before retrying")
         operation = previous["operation"] if previous else str(uuid4())
         workflow = {"workflow": (release_request_id, operation)} if release_request_id else {}
-        plan = prepare(studio, target.stage, *inputs, values, **workflow)
+        plan = prepare(studio, target.stage, *inputs, values, namespace=target.namespace, **workflow)
         if {item["metadata"]["labels"]["studio.datastrato.com/environment-id"] for item in plan["configmaps"]["items"]} != {
             target.environment_id
         }:
@@ -482,6 +485,7 @@ def main():
     parser.add_argument("--release-request-id")
     parser.add_argument("--project-id", type=int, default=PROJECT)
     parser.add_argument("--environment-id")
+    parser.add_argument("--namespace")
     parser.add_argument("--studio-api")
     parser.add_argument("--studio-token-file", type=Path)
     parser.add_argument("--manifest", type=Path)
@@ -496,7 +500,7 @@ def main():
     if args.project_id != PROJECT and not args.environment_id:
         parser.error("An independent project requires an explicit environment ID")
     target = GkeTarget(args.stage, args.kubeconfig, args.helm, args.chart, args.post_renderer,
-                       project_id=args.project_id, environment_id=args.environment_id)
+                       project_id=args.project_id, environment_id=args.environment_id, namespace=args.namespace)
     if target.custom_binding and not args.inspect and not args.release_request_id:
         parser.error("An independent target requires a received release request")
     try:

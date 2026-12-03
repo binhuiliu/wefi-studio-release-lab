@@ -15,7 +15,8 @@ from cutover import CLUSTER_UID, PROJECT, STAGES, GkeTarget, mounted_matches, ob
 
 class TargetBindingTests(TestCase):
     def test_independent_runner_requires_the_matching_cluster_namespace_binding(self):
-        target = GkeTarget("prod", "kubeconfig", "helm", "chart", project_id=107, environment_id="81")
+        target = GkeTarget("prod", "kubeconfig", "helm", "chart", project_id=107, environment_id="81",
+                           namespace="studio-release-lab-independent-prod")
         labels = {"studio-release-lab": "prod"}
         with patch.object(target, "run") as run:
             def observed():
@@ -27,6 +28,7 @@ class TargetBindingTests(TestCase):
             labels.update({"studio-release-lab-project": "107", "studio-release-lab-environment": "81"})
             observed()
             target.guard()
+            self.assertEqual(run.call_args.args[3], "studio-release-lab-independent-prod")
 
             former_target = GkeTarget("prod", "kubeconfig", "helm", "chart", project_id=PROJECT)
             with patch.object(former_target, "run",

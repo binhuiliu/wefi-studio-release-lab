@@ -52,6 +52,7 @@ publication fields stop the operation.
 
 For an independent Studio control plane, pass its `--project-id`, production
 `--environment-id`, and the release request ID created by the receiving Studio.
+Pass `--namespace` when the target runs in a separate rehearsal namespace.
 The runner checks the self-owned GKE cluster and requires the execution
 namespace to carry matching `studio-release-lab-project` and
 `studio-release-lab-environment` labels. Apply these labels after the execution

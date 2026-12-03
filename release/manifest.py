@@ -36,20 +36,20 @@ def manifest(tag):
     return {"format": 1, "tag": tag, "commit": commit, "files": files}
 
 
-def preflight(tag, expected_manifest, config_path):
+def preflight(tag, expected_manifest, config_path, *, expected_identity=None):
     actual = manifest(tag)
     if expected_manifest.read_bytes() != canonical(actual):
         raise ValueError("Expected manifest differs from the Git tag")
-    return snapshot_configuration(actual, config_path)
+    return snapshot_configuration(actual, config_path, expected_identity=expected_identity)
 
 
-def snapshot_configuration(actual, config_path):
+def snapshot_configuration(actual, config_path, *, expected_identity=None):
     config = json.loads(config_path.read_bytes())
     required = {"environment", "identity", "fineract_secret_ref", "dfbm_secret_ref"}
     environment = config.get("environment")
     if set(config) != required or environment not in {"dev", "uat", "prod"}:
         raise ValueError("Invalid environment bindings")
-    if config["identity"] != f"release-lab-{environment}" or not all(
+    if config["identity"] != (expected_identity or f"release-lab-{environment}") or not all(
         isinstance(config[key], str) and config[key] for key in required
     ):
         raise ValueError("Invalid environment identity or Secret reference")

@@ -54,6 +54,34 @@ class TargetBundleTests(TestCase):
         self.assertEqual(binding["url"], endpoint)
         self.assertEqual(binding["revision"], plan["config_revision"])
 
+    def test_separate_namespace_accepts_only_its_own_mock_endpoint(self):
+        namespace = "studio-release-lab-independent-prod"
+        source = {"tag": "release-first", "commit": "a" * 40, "manifest_sha256": "b" * 64}
+        verified = {"env_id": "842"}
+        endpoint = f"http://release-lab-fineract.{namespace}.svc.cluster.local:8080"
+        plan = {
+            **source, "stage": "prod", "env_id": "842", "id": str(uuid4()),
+            "config_revision": str(uuid4()), "config_sha256": "d" * 64,
+            "resources": {"services": {"fineract_api": {"url": endpoint, "credential": None}}},
+        }
+        files = {"studio/release-resources.json": "c" * 64}
+        self.assertEqual(prepare_resource_binding("prod", source, verified, files, plan, namespace=namespace)["url"], endpoint)
+        with self.assertRaisesRegex(ValueError, "only be sent"):
+            prepare_resource_binding("prod", source, verified, files, plan)
+
+    def test_publication_configuration_identity_matches_independent_namespace(self):
+        namespace = "studio-release-lab-independent-uat"
+        manifest, config, verified, _ = self.fixture("uat", "release-first")
+        profile = json.loads(config.read_bytes())
+        profile["identity"] = "release-lab-independent-uat"
+        config.write_bytes(canonical(profile))
+        bundle = build_bundle("uat", "release-first", manifest, config, verified, self.policies, self.values,
+                              namespace=namespace)
+        self.assertEqual(bundle["namespace"], namespace)
+        self.assertTrue(all(x["metadata"]["namespace"] == namespace for x in bundle["configmaps"]["items"]))
+        with self.assertRaisesRegex(ValueError, "Invalid environment identity"):
+            build_bundle("uat", "release-first", manifest, config, verified, self.policies, self.values)
+
     def git(self, *args):
         return subprocess.check_output(
             ["git", "-c", "user.name=Release Fixture", "-c", "user.email=fixture@example.invalid", *args],
