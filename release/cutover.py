@@ -347,7 +347,12 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         baseline.write_bytes(canonical(values))
         if objects(target.render(baseline)) != objects(active_manifest):
             raise ValueError("Chart and post-renderer do not reproduce the live release")
-        operation = str(uuid4())
+        previous = None
+        if apply and journal.exists():
+            previous = json.loads(journal.read_text().splitlines()[-1])
+            if previous.get("state") not in {"migrating", "migration-verified"} or not release_request_id:
+                raise ValueError("Reconcile the existing release journal before retrying")
+        operation = previous["operation"] if previous else str(uuid4())
         workflow = {"workflow": (release_request_id, operation)} if release_request_id else {}
         plan = prepare(studio, target.stage, *inputs, values, **workflow)
         if {item["metadata"]["labels"]["studio.datastrato.com/environment-id"] for item in plan["configmaps"]["items"]} != {
@@ -373,7 +378,13 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         if resource_binding:
             receipt["resource_plan_id"] = resource_binding["id"]
             receipt["resource_config_revision"] = resource_binding["revision"]
-        journal.touch(mode=0o600, exist_ok=False)
+        migrations = resource_binding.get("migrations", []) if resource_binding else []
+        if previous:
+            if (not migrations or previous["release"] != receipt["release"]
+                    or previous.get("resource_plan_id") != receipt.get("resource_plan_id")):
+                raise ValueError("The migration journal belongs to a different approved release")
+        else:
+            journal.touch(mode=0o600, exist_ok=False)
         def checkpoint(state):
             receipt["state"] = state
             with journal.open("a") as output:
@@ -394,9 +405,11 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
                 raise ValueError("Unexpected Studio cutover operation state")
             return response
 
-        checkpoint("acquiring")
+        if not previous:
+            checkpoint("acquiring")
         held = gate("hold")
-        checkpoint("held")
+        if not previous:
+            checkpoint("held")
         try:
             deadline = time.monotonic() + timeout
             while True:
@@ -412,12 +425,26 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
             if (target.manifest() != active_manifest or target.values() != values
                     or busy(target.airflow_state()) or gate("hold")["pending_dispatches"]):
                 raise ValueError("Target changed during cutover preflight")
+            if migrations:
+                path = f"requests/{release_request_id}/targets/{STAGES[target.stage]}/migrate"
+                checkpoint("migrating")
+                response = studio.call(path, {"operation": operation}, release_flow=True)
+                returned = response["migrations"]
+                if (response["operation"] != operation
+                        or [{field: item[field] for field in ("id", "definition_sha256")} for item in returned] != migrations
+                        or any(item.get("state") not in {"applied", "already_applied"} for item in returned)):
+                    raise ValueError("The target returned a different SQL migration receipt")
+                receipt["migrations"] = returned
+                checkpoint("migration-verified")
+                if not gate("hold").get("migrations_verified"):
+                    raise ValueError("Studio has not verified the target migrations")
             target.apply_maps(plan, dry_run=False)
             if busy(target.airflow_state()) or gate("hold")["pending_dispatches"]:
                 raise ValueError("New work appeared before Helm activation")
         except Exception:
-            gate("resume")
-            checkpoint("aborted-before-upgrade")
+            if not migrations:
+                gate("resume")
+                checkpoint("aborted-before-upgrade")
             raise
 
         # Unknown or failed cutover leaves the gate held for specific recovery.

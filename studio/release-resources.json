@@ -1,4 +1,52 @@
 {
   "format": 1,
-  "services": ["fineract_api"]
+  "services": [
+    "fineract_api"
+  ],
+  "default_tables": {
+    "ods.release_customer": {
+      "connection": "rehearsal_db",
+      "table": "release_customer"
+    }
+  },
+  "sql_migrations": {
+    "create_release_customer": {
+      "target": "ods.release_customer",
+      "file": "studio/migrations/create_release_customer.sql",
+      "before": [],
+      "after": [
+        {
+          "name": "id",
+          "type": "BIGINT",
+          "nullable": false
+        }
+      ]
+    },
+    "add_release_risk": {
+      "target": "ods.release_customer",
+      "file": "studio/migrations/add_release_risk.sql",
+      "depends_on": [
+        "create_release_customer"
+      ],
+      "before": [
+        {
+          "name": "id",
+          "type": "BIGINT",
+          "nullable": false
+        }
+      ],
+      "after": [
+        {
+          "name": "id",
+          "type": "BIGINT",
+          "nullable": false
+        },
+        {
+          "name": "risk_level",
+          "type": "VARCHAR(24)",
+          "nullable": true
+        }
+      ]
+    }
+  }
 }

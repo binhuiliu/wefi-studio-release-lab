@@ -64,7 +64,7 @@ def read_dag(source, path, expected_id):
     return source.decode("utf-8")
 
 
-def prepare_resource_binding(stage, snapshot, verified, files, plan):
+def prepare_resource_binding(stage, snapshot, verified, files, plan, *, managed=False):
     if "studio/release-resources.json" not in files:
         if plan is not None:
             raise ValueError("An undeclared release cannot use a resource plan")
@@ -79,20 +79,31 @@ def prepare_resource_binding(stage, snapshot, verified, files, plan):
     service = resources["services"].get("fineract_api")
     if (not service or set(resources["services"]) != {"fineract_api"} or service.get("credential")
             or any(resources.get(key) for key in (
-                "connections", "read_tables", "write_tables", "dbt_profiles", "secrets", "variables", "execution_identity",
+                "read_tables", "dbt_profiles", "secrets", "variables", "execution_identity",
             ))):
         raise ValueError("The rehearsal target only supports the Fineract mock binding")
+    migrations = resources.get("sql_migrations", [])
+    tables = resources.get("write_tables", {})
+    connections = resources.get("connections", {})
+    if migrations:
+        if (not managed or any(row.get("dialect") != "postgres" for row in migrations)
+                or {row["logical_target"] for row in migrations} != set(tables)
+                or {row["connection"] for row in tables.values()} != set(connections)):
+            raise ValueError("Rehearsal migrations require an approved managed PostgreSQL target")
+    elif tables or connections:
+        raise ValueError("Rehearsal data connections require an approved release migration")
     endpoint = f"http://release-lab-fineract.studio-release-lab-{stage}.svc.cluster.local:8080"
     if service["url"].rstrip("/") != endpoint:
         raise ValueError("The rehearsal credential may only be sent to this environment's mock service")
     return {"id": plan["id"], "revision": plan["config_revision"], "sha256": plan["config_sha256"],
-            "url": service["url"]}
+            "url": service["url"],
+            "migrations": [{"id": row["id"], "definition_sha256": row["definition_sha256"]} for row in migrations]}
 
 
 def build_bundle(stage, tag, manifest_path, config_path, verified, policies, current_values,
                  promotion=None, resource_plan=None, studio_release=None):
     snapshot, files = read_snapshot(stage, tag, manifest_path, config_path, verified, promotion, studio_release)
-    binding = prepare_resource_binding(stage, snapshot, verified, files, resource_plan)
+    binding = prepare_resource_binding(stage, snapshot, verified, files, resource_plan, managed=studio_release is not None)
     namespace = f"studio-release-lab-{stage}"
     existing = current_values.get("orchestration") or {}
     if not existing.get("enabled") or not existing.get("settingsSecret") or not existing.get("nativeClientSecret"):
