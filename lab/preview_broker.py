@@ -102,7 +102,7 @@ def job_spec(name, project, dag, source):
     }
 
 
-def trial_spec(name, project, environment, dag, source, business_date):
+def trial_spec(name, project, environment, dag, source, business_date, inputs=None, actor=None):
     job = job_spec(name, project, dag, source)
     job["metadata"]["labels"]["studio-trial-environment"] = environment
     job["metadata"]["annotations"]["studio-trial-date"] = business_date
@@ -115,6 +115,16 @@ def trial_spec(name, project, environment, dag, source, business_date):
         {"name": "DAG_TRIAL_DAG", "value": dag},
         {"name": "DAG_TRIAL_DATE", "value": business_date},
     ])
+    if actor is not None:
+        job["metadata"]["annotations"]["studio-trial-actor"] = actor
+    if inputs is not None:
+        encoded = json.dumps(inputs, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        aliases = json.dumps(sorted(inputs["postgres"]))
+        job["metadata"]["annotations"].update({
+            "studio-trial-configuration": inputs["revision"],
+            "studio-trial-inputs": aliases,
+        })
+        container["env"].append({"name": "STUDIO_TRIAL_POSTGRES_INPUT", "value": encoded})
     return job
 
 
@@ -125,6 +135,8 @@ def trial_result(log, metadata, job_failed):
         "dag_id": annotations["studio-parser-dag"],
         "source_sha256": annotations["studio-parser-sha256"],
         "business_date": annotations["studio-trial-date"],
+        "configuration_revision": annotations.get("studio-trial-configuration"),
+        "input_aliases": json.loads(annotations.get("studio-trial-inputs", "[]")),
         "tasks": [],
         "log": log.decode("utf-8", errors="replace"),
     }
@@ -199,6 +211,18 @@ class Handler(BaseHTTPRequestHandler):
             if trial:
                 environment = self.headers.get("X-Studio-Trial-Environment", "")
                 business_date, identity = body["business_date"], body["identity"]
+                inputs = body.get("inputs")
+                actor = self.headers.get("X-Studio-Trial-Actor")
+                if (actor is not None and not PROJECT.fullmatch(actor)) or (inputs is not None and actor is None):
+                    raise ValueError
+                if inputs is not None and (
+                    not isinstance(inputs, dict) or set(inputs) != {"revision", "postgres"}
+                    or not re.fullmatch(r"[a-f0-9-]{36}", inputs["revision"])
+                    or not isinstance(inputs["postgres"], dict) or not 1 <= len(inputs["postgres"]) <= 4
+                    or len(json.dumps(inputs, ensure_ascii=False).encode()) > 32768
+                ):
+                    raise ValueError
+
                 if (not PROJECT.fullmatch(environment) or not REQUEST_ID.fullmatch(identity)
                         or date.fromisoformat(business_date).isoformat() != business_date):
                     raise ValueError
@@ -208,7 +232,7 @@ class Handler(BaseHTTPRequestHandler):
         if trial:
             scope = hashlib.sha256(f"{project}/{environment}/{identity}".encode()).hexdigest()
             name = "dag-trial-" + scope[:32]
-            job = trial_spec(name, project, environment, dag, source, business_date)
+            job = trial_spec(name, project, environment, dag, source, business_date, inputs, actor)
         else:
             name = "dag-preview-" + secrets.token_hex(16)
             job = job_spec(name, project, dag, source)
@@ -245,9 +269,13 @@ class Handler(BaseHTTPRequestHandler):
         try:
             document = json.loads(kube(f"{self.server.jobs_path}/{name}"))
             metadata = document["metadata"]
-            if (metadata["labels"].get("studio-parser-project") != project or trial and
-                    metadata["labels"].get("studio-trial-environment") !=
-                    self.headers.get("X-Studio-Trial-Environment", "")):
+            expected_actor = metadata.get("annotations", {}).get("studio-trial-actor")
+            if metadata["labels"].get("studio-parser-project") != project or (
+                trial and (
+                    metadata["labels"].get("studio-trial-environment") != self.headers.get("X-Studio-Trial-Environment", "")
+                    or expected_actor is not None and expected_actor != self.headers.get("X-Studio-Trial-Actor")
+                )
+            ):
                 self.reply(404, {"detail": "Preview job not found"})
                 return
             state = document.get("status", {})
