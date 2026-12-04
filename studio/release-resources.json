@@ -131,7 +131,10 @@
       "target": "ods.lab_git_review_customer"
     }
   },
-  "variables": {"release_label": {"type": "string", "required": true}},
+  "variables": {
+    "release_label": {"type": "string", "required": true},
+    "lab_customer_sample_limit": {"type": "integer", "default": 2, "runtime_override": true}
+  },
   "write_tables": [
     "ods.lab_batch_ingestion",
     "ods.lab_git_review_customer",
