@@ -95,6 +95,7 @@ class CutoverTests(TestCase):
         self.target.airflow_state.return_value = {
             "active_runs": 0, "active_tasks": 0, "scheduled_soon": [],
         }
+        self.target.studio_dag_pauses.return_value = {"11": False}
         self.plan = {"release": {"tag": "release-first"}, "configmaps": {"items": [
             {"metadata": {"labels": {"studio.datastrato.com/environment-id": "572537019553366016"}}},
         ]}, "values_overrides": {"generation": 4}}
@@ -157,6 +158,7 @@ class CutoverTests(TestCase):
 
         def respond(path, data, **_):
             if path.endswith("/resume"):
+                self.target.studio_dag_pauses.assert_called_with({"11": "old"}, {"11": True})
                 self.target.verify.assert_called_once_with(self.plan)
                 self.target.align_studio_dags.assert_called_once_with({"22": "new"}, {"11": "old"}, 0)
                 self.assertEqual(data["workflow_activation_sha256"], proof)
@@ -168,6 +170,19 @@ class CutoverTests(TestCase):
         self.studio.call.side_effect = respond
         result = publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
         self.assertEqual(result["workflow_jobs"], {"22": "new"})
+
+    def test_abort_restores_only_the_retiring_dag_to_its_original_pause(self):
+        self.target.airflow_state.return_value["scheduled_soon"] = ["unrelated-dag"]
+        self.studio.call.side_effect = lambda path, data, **_: {
+            **data, "state": "open" if path.endswith("resume") else "held",
+            "pending_dispatches": 0, "workflow_activation_sha256": "a" * 64,
+            "retiring_workflow_jobs": {"11": "old"},
+        }
+        with self.assertRaisesRegex(ValueError, "schedule is due"):
+            publish(self.target, self.studio, (), self.journal, apply=True, timeout=0)
+        calls = [item.args for item in self.target.studio_dag_pauses.call_args_list]
+        self.assertEqual(calls, [({"11": "old"},), ({"11": "old"}, {"11": True}), ({"11": False}, {"11": False})])
+        self.target.upgrade.assert_not_called()
 
     def test_retry_after_lost_activation_response_only_reopens_the_verified_release(self):
         self.plan["resource_binding"] = {"id": "plan", "revision": "config"}
