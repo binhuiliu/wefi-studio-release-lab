@@ -1,0 +1,38 @@
+{
+  "format": 1,
+  "asset_id": "studio-1012",
+  "kind": "advanced_pipeline",
+  "name": "Scheduled release waiting for a native DAG",
+  "description": "Runs one read-only query after the corresponding synthetic native interval.",
+  "graph": [],
+  "nodes": [
+    {
+      "operator": "SQLOperator",
+      "name": "Scheduled release waiting for a native DAG",
+      "node_key": "native_schedule_consumer",
+      "config": {
+        "source": {
+          "data_source_name": "rehearsal_db",
+          "sql": "SELECT 1"
+        }
+      }
+    }
+  ],
+  "schedule": {
+    "cron": "*/4 * * * *",
+    "timezone": "UTC",
+    "end_at": "2026-12-04T08:15:00",
+    "retries": 0,
+    "retry_delay_seconds": 90,
+    "name": "Native schedule wait lab",
+    "dependencies": [
+      {
+        "target_source": "native",
+        "target": "native.release_schedule_source",
+        "match_mode": "schedule",
+        "wait_time": 0,
+        "timeout": 180
+      }
+    ]
+  }
+}
