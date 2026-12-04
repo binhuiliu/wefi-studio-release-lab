@@ -1,0 +1,41 @@
+{
+  "format": 1,
+  "asset_id": "studio-1011",
+  "kind": "advanced_pipeline",
+  "name": "Scheduled release downstream",
+  "description": "Reads synthetic data during the bounded UAT scheduling rehearsal.",
+  "graph": [],
+  "nodes": [
+    {
+      "operator": "SQLOperator",
+      "name": "Scheduled release downstream",
+      "node_key": "release_schedule_sink",
+      "config": {
+        "source": {
+          "data_source_name": "rehearsal_db",
+          "sql": "SELECT 1"
+        }
+      }
+    }
+  ],
+  "schedule": {
+    "cron": "*/4 * * * *",
+    "timezone": "UTC",
+    "end_at": "2026-12-04T07:45:00",
+    "retry_delay_seconds": 90,
+    "retries": 0,
+    "name": "Scheduled release lab",
+    "dependencies": [
+      {
+        "target_source": "studio",
+        "asset_id": "studio-1010",
+        "schedule_name": "Scheduled release lab",
+        "node_key": [
+          "release_schedule_source"
+        ],
+        "timeout": 180,
+        "dependency_mode": "window_all"
+      }
+    ]
+  }
+}
