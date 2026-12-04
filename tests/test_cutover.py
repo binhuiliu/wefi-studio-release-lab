@@ -50,7 +50,9 @@ class RuntimeOverlayTests(TestCase):
             self.assertTrue(Path(target.renderer[1]).exists())
             self.assertEqual((Path(apply) / "active.yaml").read_text(), "apply")
 
-    def test_cutover_preserves_reviewed_scheduler_worker_and_dp_images(self):
+    def test_cutover_preserves_reviewed_images_and_dp_log_service(self):
+        log_host = {"name": "STUDIO_NATIVE_WORKSPACE_LOG_HOST", "value": "worker.uat.svc.cluster.local"}
+
         def manifest(tag):
             def workload(name, containers):
                 return {
@@ -59,11 +61,13 @@ class RuntimeOverlayTests(TestCase):
                     "spec": {"template": {"spec": {"containers": containers}}},
                 }
 
+            containers = [{"name": name, "image": f"{name}:{tag}"}
+                          for name in ("agent", "dp-server", "scheduler", "worker")]
+            containers[1]["env"] = [{"name": "POD_NAME", "value": tag}]
+            if tag == "active":
+                containers[1]["env"].append(log_host)
             return yaml.safe_dump_all([
-                workload("studio-execution", [
-                    {"name": name, "image": f"{name}:{tag}"}
-                    for name in ("agent", "dp-server", "scheduler", "worker")
-                ]),
+                workload("studio-execution", containers),
                 workload("studio-execution-native-worker", [{"name": "worker", "image": f"native:{tag}"}]),
             ])
 
@@ -72,6 +76,7 @@ class RuntimeOverlayTests(TestCase):
         self.assertEqual([c["image"] for c in containers], [
             "agent:chart", "dp-server:active", "scheduler:active", "worker:active",
         ])
+        self.assertEqual(containers[1]["env"], [{"name": "POD_NAME", "value": "chart"}, log_host])
         native = merged["StatefulSet", "studio-execution-native-worker"]["spec"]["template"]["spec"]["containers"]
         self.assertEqual([c["image"] for c in native], ["native:active"])
 from manifest import digest
