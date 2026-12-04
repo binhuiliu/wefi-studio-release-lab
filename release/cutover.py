@@ -187,12 +187,13 @@ def retain_overlays(active_manifest, rendered_manifest, resource_overlay=None):
         after = get_container(rendered, workload, name)
         if field in before:
             after[field] = before[field]
-    log_host = "STUDIO_NATIVE_WORKSPACE_LOG_HOST"
+    configured_dp_env = {"STUDIO_NATIVE_WORKSPACE_LOG_HOST", "RECURVE_HOME", "RECURVE__ENVIRONMENT_ID"}
     active_dp = get_container(active, "studio-execution", "dp-server")
-    approved = [env for env in active_dp.get("env", []) if env["name"] == log_host]
+    approved = [env for env in active_dp.get("env", []) if env["name"] in configured_dp_env]
     if approved:
         dp = get_container(rendered, "studio-execution", "dp-server")
-        dp["env"] = [env for env in dp.get("env", []) if env["name"] != log_host] + approved
+        names = {env["name"] for env in approved}
+        dp["env"] = [env for env in dp.get("env", []) if env["name"] not in names] + approved
     worker = native_worker(rendered)
     active_worker = native_worker(active)
     if resource_overlay is None:
