@@ -210,6 +210,34 @@ class CutoverTests(TestCase):
         self.target.align_studio_dags.assert_called_once()
         self.assertEqual(self.states()[-1], "open")
 
+    def test_retry_after_lost_hold_response_reuses_the_recorded_operation(self):
+        self.plan["resource_binding"] = {"id": "plan", "revision": "config"}
+        submitted = []
+
+        def respond(path, data, **_):
+            if path.endswith("/hold"):
+                submitted.append(data.copy())
+                if len(submitted) == 1:
+                    raise TimeoutError("Response lost after hold")
+            return {**data, "state": "open" if path.endswith("/resume") else "held", "pending_dispatches": 0}
+
+        self.studio.call.side_effect = respond
+        with self.assertRaisesRegex(TimeoutError, "after hold"):
+            publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
+        self.assertEqual(self.states(), ["acquiring"])
+        self.target.upgrade.assert_not_called()
+        self.target.manifest.side_effect = ["baseline", "baseline", "candidate"]
+        self.target.render.side_effect = ["baseline", "candidate"]
+        with self.assertRaisesRegex(ValueError, "Reconcile the existing release journal"):
+            publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="other")
+        self.assertEqual(len(submitted), 1)
+        self.target.manifest.side_effect = ["baseline", "baseline", "candidate"]
+        self.target.render.side_effect = ["baseline", "candidate"]
+        result = publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
+        self.assertEqual(self.states(), ["acquiring", "held", "upgrading", "verified", "open"])
+        self.assertEqual(submitted, [{"operation": result["operation"], "resource_plan_id": "plan"}] * 4)
+        self.target.upgrade.assert_called_once()
+
     def test_new_job_inherits_pause_from_the_same_asset_and_lost_response_rechecks_it(self):
         self.plan["resource_binding"] = {"id": "plan", "revision": "config"}
         proof = "a" * 64
