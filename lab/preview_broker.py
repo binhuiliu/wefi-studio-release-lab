@@ -1,5 +1,6 @@
 """Submit bounded, credential-free Airflow graph jobs for Studio."""
 
+from datetime import date
 import hashlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,11 +17,14 @@ from urllib.request import Request, urlopen
 from render_job import AIRFLOW_IMAGE
 
 NAME = re.compile(r"dag-preview-[0-9a-f]{32}")
+TRIAL = re.compile(r"dag-trial-[0-9a-f]{32}")
+REQUEST_ID = re.compile(r"[0-9a-f]{32}")
 PROJECT = re.compile(r"[1-9][0-9]{0,18}")
 DAG_ID = re.compile(r"native\.[A-Za-z0-9_.-]{1,200}")
 TOKEN_DIR = Path("/var/run/secrets/kubernetes.io/serviceaccount")
 MAX_SOURCE = 64 * 1024
 MAX_REPLY = 1024 * 1024
+TRIAL_LOG_BYTES = 64 * 1024
 
 # The untrusted source is data passed to this fixed launcher. The source never
 # executes in the broker, which is the only process that holds a K8s token.
@@ -98,6 +102,58 @@ def job_spec(name, project, dag, source):
     }
 
 
+def trial_spec(name, project, environment, dag, source, business_date, inputs=None, actor=None):
+    job = job_spec(name, project, dag, source)
+    job["metadata"]["labels"]["studio-trial-environment"] = environment
+    job["metadata"]["annotations"]["studio-trial-date"] = business_date
+    job["spec"].update(activeDeadlineSeconds=300, ttlSecondsAfterFinished=900)
+    container, = job["spec"]["template"]["spec"]["containers"]
+    container["command"] = ["python", "-B", "/input/run_draft.py"]
+    container["env"].extend([
+        {"name": "AIRFLOW__DATABASE__SQL_ALCHEMY_CONN", "value": "sqlite:////tmp/airflow.db"},
+        {"name": "AIRFLOW__CORE__EXECUTOR", "value": "SequentialExecutor"},
+        {"name": "DAG_TRIAL_DAG", "value": dag},
+        {"name": "DAG_TRIAL_DATE", "value": business_date},
+    ])
+    if actor is not None:
+        job["metadata"]["annotations"]["studio-trial-actor"] = actor
+    if inputs is not None:
+        encoded = json.dumps(inputs, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        aliases = json.dumps(sorted(inputs["postgres"]))
+        job["metadata"]["annotations"].update({
+            "studio-trial-configuration": inputs["revision"],
+            "studio-trial-inputs": aliases,
+        })
+        container["env"].append({"name": "STUDIO_TRIAL_POSTGRES_INPUT", "value": encoded})
+    return job
+
+
+def trial_result(log, metadata, job_failed):
+    annotations = metadata["annotations"]
+    result = {
+        "state": "failed",
+        "dag_id": annotations["studio-parser-dag"],
+        "source_sha256": annotations["studio-parser-sha256"],
+        "business_date": annotations["studio-trial-date"],
+        "configuration_revision": annotations.get("studio-trial-configuration"),
+        "input_aliases": json.loads(annotations.get("studio-trial-inputs", "[]")),
+        "tasks": [],
+        "log": log.decode("utf-8", errors="replace"),
+    }
+    if job_failed:
+        return result
+    try:
+        summary = json.loads(log.rstrip().rsplit(b"\n", 1)[-1])
+        if (summary["state"] not in {"succeeded", "failed"} or any(
+            summary[key] != result[key] for key in ("dag_id", "source_sha256", "business_date")
+        )):
+            raise ValueError
+        result.update({key: summary[key] for key in ("state", "run_id", "tasks", "tasks_truncated")})
+    except (KeyError, TypeError, ValueError, UnicodeDecodeError):
+        pass
+    return result
+
+
 def result_from_log(log, dag, digest):
     try:
         values = json.loads(log.rstrip().rsplit(b"\n", 1)[-1])
@@ -140,7 +196,8 @@ class Handler(BaseHTTPRequestHandler):
         project = self.role()
         if project is None:
             return
-        if self.path != "/jobs":
+        trial = self.path == "/trials"
+        if self.path != "/jobs" and not trial:
             self.reply(404, {"detail": "Preview endpoint not found"})
             return
         try:
@@ -151,15 +208,50 @@ class Handler(BaseHTTPRequestHandler):
             dag, source = body["dag_id"], body["source"]
             if not DAG_ID.fullmatch(dag) or not 0 < len(source.encode()) <= MAX_SOURCE:
                 raise ValueError
+            if trial:
+                environment = self.headers.get("X-Studio-Trial-Environment", "")
+                business_date, identity = body["business_date"], body["identity"]
+                inputs = body.get("inputs")
+                actor = self.headers.get("X-Studio-Trial-Actor")
+                if (actor is not None and not PROJECT.fullmatch(actor)) or (inputs is not None and actor is None):
+                    raise ValueError
+                if inputs is not None and (
+                    not isinstance(inputs, dict) or set(inputs) != {"revision", "postgres"}
+                    or not re.fullmatch(r"[a-f0-9-]{36}", inputs["revision"])
+                    or not isinstance(inputs["postgres"], dict) or not 1 <= len(inputs["postgres"]) <= 4
+                    or len(json.dumps(inputs, ensure_ascii=False).encode()) > 32768
+                ):
+                    raise ValueError
+
+                if (not PROJECT.fullmatch(environment) or not REQUEST_ID.fullmatch(identity)
+                        or date.fromisoformat(business_date).isoformat() != business_date):
+                    raise ValueError
         except (ValueError, KeyError, TypeError, AttributeError):
             self.reply(400, {"detail": "Invalid native DAG source"})
             return
-        name = "dag-preview-" + secrets.token_hex(16)
+        if trial:
+            scope = hashlib.sha256(f"{project}/{environment}/{identity}".encode()).hexdigest()
+            name = "dag-trial-" + scope[:32]
+            job = trial_spec(name, project, environment, dag, source, business_date, inputs, actor)
+        else:
+            name = "dag-preview-" + secrets.token_hex(16)
+            job = job_spec(name, project, dag, source)
         try:
-            kube(self.server.jobs_path, job_spec(name, project, dag, source))
-        except KubernetesError:
-            self.reply(503, {"detail": "Graph parser unavailable"})
-            return
+            kube(self.server.jobs_path, job)
+        except KubernetesError as error:
+            if not trial or error.status != 409:
+                self.reply(503, {"detail": "Airflow draft worker unavailable"})
+                return
+            try:
+                existing = json.loads(kube(f"{self.server.jobs_path}/{name}"))["metadata"]
+                expected = job["metadata"]
+                if (any(existing["labels"].get(k) != v for k, v in expected["labels"].items()) or
+                        any(existing["annotations"].get(k) != v for k, v in expected["annotations"].items())):
+                    self.reply(409, {"detail": "Trial identity belongs to a different draft"})
+                    return
+            except KubernetesError:
+                self.reply(503, {"detail": "Airflow draft worker unavailable"})
+                return
         self.reply(202, {"job_id": name, "state": "pending"})
 
     def do_GET(self):
@@ -169,30 +261,46 @@ class Handler(BaseHTTPRequestHandler):
         project = self.role()
         if project is None:
             return
-        name = self.path.removeprefix("/jobs/")
-        if not NAME.fullmatch(name):
+        trial = self.path.startswith("/trials/")
+        name = self.path.removeprefix("/trials/" if trial else "/jobs/")
+        if not (TRIAL if trial else NAME).fullmatch(name):
             self.reply(404, {"detail": "Preview job not found"})
             return
         try:
             document = json.loads(kube(f"{self.server.jobs_path}/{name}"))
             metadata = document["metadata"]
-            if metadata["labels"].get("studio-parser-project") != project:
+            expected_actor = metadata.get("annotations", {}).get("studio-trial-actor")
+            if metadata["labels"].get("studio-parser-project") != project or (
+                trial and (
+                    metadata["labels"].get("studio-trial-environment") != self.headers.get("X-Studio-Trial-Environment", "")
+                    or expected_actor is not None and expected_actor != self.headers.get("X-Studio-Trial-Actor")
+                )
+            ):
                 self.reply(404, {"detail": "Preview job not found"})
                 return
             state = document.get("status", {})
-            if any(c["type"] == "Failed" and c["status"] == "True" for c in state.get("conditions", [])):
+            failed = any(c["type"] == "Failed" and c["status"] == "True" for c in state.get("conditions", []))
+            if failed and not trial:
                 self.reply(200, {"state": "failed", "detail": "Airflow could not parse the DAG"})
                 return
-            if not state.get("succeeded"):
+            if not state.get("succeeded") and not failed:
                 self.reply(200, {"state": "pending"})
                 return
             selector = urlencode({"labelSelector": f"job-name={name}"})
             pods = json.loads(kube(f"{self.server.core_path}/pods?{selector}"))["items"]
-            pod = next((p["metadata"]["name"] for p in pods if p.get("status", {}).get("phase") == "Succeeded"), None)
+            phase = "Failed" if failed else "Succeeded"
+            pod = next((p["metadata"]["name"] for p in pods if p.get("status", {}).get("phase") == phase), None)
+            if not pod and failed:
+                self.reply(200, trial_result(b"", metadata, True))
+                return
             if pod is None:
                 self.reply(200, {"state": "pending"})
                 return
-            log = kube(f"{self.server.core_path}/pods/{pod}/log?container=parser&limitBytes={MAX_REPLY}")
+            limit = TRIAL_LOG_BYTES if trial else MAX_REPLY
+            log = kube(f"{self.server.core_path}/pods/{pod}/log?container=parser&limitBytes={limit}")
+            if trial:
+                self.reply(200, trial_result(log, metadata, failed))
+                return
             annotations = metadata["annotations"]
             self.reply(200, result_from_log(log, annotations["studio-parser-dag"], annotations["studio-parser-sha256"]))
         except KubernetesError as error:
