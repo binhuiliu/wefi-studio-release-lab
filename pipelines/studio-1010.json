@@ -1,0 +1,29 @@
+{
+  "format": 1,
+  "asset_id": "studio-1010",
+  "kind": "advanced_pipeline",
+  "name": "Scheduled release upstream",
+  "description": "Reads synthetic data during the bounded UAT scheduling rehearsal.",
+  "graph": [],
+  "nodes": [
+    {
+      "operator": "SQLOperator",
+      "name": "Scheduled release upstream",
+      "node_key": "release_schedule_source",
+      "config": {
+        "source": {
+          "data_source_name": "rehearsal_db",
+          "sql": "SELECT pg_sleep(45)"
+        }
+      }
+    }
+  ],
+  "schedule": {
+    "cron": "*/4 * * * *",
+    "timezone": "UTC",
+    "end_at": "2026-12-04T07:45:00",
+    "retry_delay_seconds": 90,
+    "retries": 0,
+    "name": "Scheduled release lab"
+  }
+}
