@@ -173,18 +173,26 @@ def native_worker(manifest):
 def retain_overlays(active_manifest, rendered_manifest, resource_overlay=None):
     active = objects(active_manifest)
     rendered = objects(rendered_manifest)
+
+    def get_container(manifest, workload, name):
+        workload_spec = manifest[("StatefulSet", workload)]["spec"]["template"]["spec"]
+        return next(container for container in workload_spec["containers"] if container["name"] == name)
+
     for workload, name, field in (("studio-execution", "dp-server", "image"),
                                   ("studio-execution", "scheduler", "image"),
                                   ("studio-execution", "worker", "image"),
                                   ("studio-execution-native-worker", "worker", "envFrom"),
                                   ("studio-execution-native-worker", "worker", "image")):
-        def get_container(manifest):
-            workload_spec = manifest[("StatefulSet", workload)]["spec"]["template"]["spec"]
-            return next(c for c in workload_spec["containers"] if c["name"] == name)
-        before = get_container(active)
-        after = get_container(rendered)
+        before = get_container(active, workload, name)
+        after = get_container(rendered, workload, name)
         if field in before:
             after[field] = before[field]
+    log_host = "STUDIO_NATIVE_WORKSPACE_LOG_HOST"
+    active_dp = get_container(active, "studio-execution", "dp-server")
+    approved = [env for env in active_dp.get("env", []) if env["name"] == log_host]
+    if approved:
+        dp = get_container(rendered, "studio-execution", "dp-server")
+        dp["env"] = [env for env in dp.get("env", []) if env["name"] != log_host] + approved
     worker = native_worker(rendered)
     active_worker = native_worker(active)
     if resource_overlay is None:
