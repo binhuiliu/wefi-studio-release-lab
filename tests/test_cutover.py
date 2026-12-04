@@ -202,8 +202,19 @@ class CutoverTests(TestCase):
         with self.assertRaisesRegex(TimeoutError, "Response lost"):
             publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
         self.assertEqual(self.states()[-1], "verified")
+        # Helm now reports generation 4, while preparing another release
+        # against it would propose generation 5.
+        self.target.values.return_value = {"generation": 4}
+        self.plan["values_overrides"] = {"generation": 5}
+        self.target.manifest.side_effect = ["changed"]
+        self.target.render.side_effect = ["changed", "changed"]
+        with self.assertRaisesRegex(ValueError, "no longer matches"):
+            publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
+        self.assertEqual(len(resumptions), 1)
         self.target.manifest.side_effect = ["candidate"]
-        self.target.render.side_effect = ["candidate", "candidate"]
+        self.target.render.side_effect = lambda file: (
+            "candidate" if json.loads(file.read_text())["generation"] == 4 else "next-generation"
+        )
         result = publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
         self.assertEqual(resumptions, [{"operation": result["operation"], "workflow_activation_sha256": proof}] * 2)
         self.target.upgrade.assert_called_once()
