@@ -77,6 +77,26 @@ with create_session() as db:
 """
 
 
+STUDIO_DAG_PAUSES = """
+import json, os
+from pathlib import Path
+for filename in ("STUDIO_AIRFLOW_ENV_FILE", "STUDIO_AIRFLOW_SETTINGS_FILE"):
+    values = json.loads(Path(os.environ[filename]).read_text())
+    os.environ.update({key: value for key, value in values.items() if key.startswith("AIRFLOW__")})
+from airflow.models import DagModel
+from airflow.utils.session import create_session
+with create_session() as db:
+    rows = db.query(DagModel).filter(DagModel.dag_id.in_(jobs)).order_by(DagModel.dag_id).with_for_update().all()
+    if set(jobs) != {row.dag_id for row in rows}:
+        raise RuntimeError("A retiring Studio DAG is missing")
+    if desired is not None:
+        for row in rows:
+            row.is_paused = desired[row.dag_id]
+    result = {row.dag_id: row.is_paused for row in rows}
+print(json.dumps(result))
+"""
+
+
 def drain_pending(held):
     return held["pending_dispatches"] or held.get("pending_workflow_runs", 0)
 
@@ -347,6 +367,17 @@ class GkeTarget:
     def airflow_state(self):
         return self.worker_python(AIRFLOW_STATE)
 
+    def studio_dag_pauses(self, jobs, desired=None):
+        if not jobs or not all(isinstance(key, str) and re.fullmatch(r"[1-9][0-9]{0,19}", key) for key in jobs):
+            raise ValueError("Invalid retiring Studio scheduler jobs")
+        if desired is not None and (set(desired) != set(jobs) or not all(type(v) is bool for v in desired.values())):
+            raise ValueError("Invalid Studio DAG pause snapshot")
+        code = f"jobs = {sorted(jobs)!r}\ndesired = {desired!r}\n" + STUDIO_DAG_PAUSES
+        actual = self.worker_python(code)
+        if set(actual) != set(jobs) or (desired is not None and actual != desired):
+            raise ValueError("Airflow did not read back the requested Studio DAG pauses")
+        return actual
+
     def align_studio_dags(self, incoming, outgoing, timeout):
         if not all(isinstance(key, str) and re.fullmatch(r"[1-9][0-9]{0,19}", key)
                    for key in [*incoming, *outgoing]) or set(incoming) & set(outgoing):
@@ -503,6 +534,14 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         if not previous:
             checkpoint("held")
         try:
+            retiring = held.get("retiring_workflow_jobs") or {}
+            if retiring:
+                pauses = previous.get("workflow_pauses") if previous else None
+                if pauses is None:
+                    pauses = target.studio_dag_pauses(retiring)
+                receipt["workflow_pauses"] = pauses
+                checkpoint(previous["state"] if previous else "held")
+                target.studio_dag_pauses(retiring, dict.fromkeys(retiring, True))
             deadline = time.monotonic() + timeout
             while True:
                 activity = target.airflow_state()
@@ -537,6 +576,8 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
             if not migrations:
                 parameters = {"abort": True} if held.get("workflow_activation_sha256") else {}
                 gate("resume", **parameters)
+                if "workflow_pauses" in receipt:
+                    target.studio_dag_pauses(receipt["workflow_pauses"], receipt["workflow_pauses"])
                 checkpoint("aborted-before-upgrade")
             raise
 
