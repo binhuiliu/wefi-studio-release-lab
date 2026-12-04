@@ -483,12 +483,12 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         previous = None
         if apply and journal.exists():
             previous = json.loads(journal.read_text().splitlines()[-1])
-            recoverable = previous.get("state") in {"held", "migrating", "migration-verified"}
+            recoverable = previous.get("state") in {"acquiring", "held", "migrating", "migration-verified"}
             if previous.get("state") == "verified":
                 recoverable = previous.get("release_request_id") == release_request_id and bool(
                     previous.get("workflow_activation_sha256")
                 )
-            if not recoverable or not release_request_id:
+            if not recoverable or not release_request_id or previous.get("release_request_id") != release_request_id:
                 raise ValueError("Reconcile the existing release journal before retrying")
         operation = previous["operation"] if previous else str(uuid4())
         workflow = {"workflow": (release_request_id, operation)} if release_request_id else {}
@@ -522,7 +522,7 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
             receipt["resource_config_revision"] = resource_binding["revision"]
         migrations = resource_binding.get("migrations", []) if resource_binding else []
         if previous:
-            if (not migrations or previous["release"] != receipt["release"]
+            if ((not migrations and previous["state"] != "acquiring") or previous["release"] != receipt["release"]
                     or previous.get("resource_plan_id") != receipt.get("resource_plan_id")):
                 raise ValueError("The migration journal belongs to a different approved release")
         else:
@@ -547,7 +547,8 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         if not previous:
             checkpoint("acquiring")
         held = gate("hold")
-        if not previous:
+        resumed_state = previous["state"] if previous and previous["state"] != "acquiring" else "held"
+        if resumed_state == "held":
             checkpoint("held")
         try:
             retiring = held.get("retiring_workflow_jobs") or {}
@@ -556,7 +557,7 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
                 if pauses is None:
                     pauses = target.studio_dag_pauses(retiring)
                 receipt["workflow_pauses"] = pauses
-                checkpoint(previous["state"] if previous else "held")
+                checkpoint(resumed_state)
                 target.studio_dag_pauses(retiring, dict.fromkeys(retiring, True))
             deadline = time.monotonic() + timeout
             while True:
