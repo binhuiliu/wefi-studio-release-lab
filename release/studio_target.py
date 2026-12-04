@@ -48,8 +48,9 @@ class Studio:
             raise ValueError(f"Studio rejected {path} (code {doc.get('code')})")
         return doc["data"]
 
-    def target_package(self, request_id, env_id):
-        route = f"requests/{request_id}/targets/{env_id}/package"
+    def target_package(self, request_id, env_id, *, git_snapshot=False):
+        artifact = "git-snapshot" if git_snapshot else "package"
+        route = f"requests/{request_id}/targets/{env_id}/{artifact}"
         req = Request(self.base + "/orchestration/release-flow/" + route + self.query,
                       headers={"Authorization": f"Bearer {self.token}", "Accept": "application/zip"})
         try:
@@ -62,7 +63,7 @@ class Studio:
             raise ValueError("The target package is unavailable") from None
 
 
-def read_target_package(payload, sha256, release):
+def read_target_package(payload, sha256, release, *, git_snapshot=False):
     if not re.fullmatch(r"[0-9a-f]{64}", sha256 or "") or len(payload) > 36 * 1024 * 1024 or digest(payload) != sha256:
         raise ValueError("Target package checksum does not match")
     try:
@@ -77,7 +78,8 @@ def read_target_package(payload, sha256, release):
                     or manifest["tag"] != release["tag"] or manifest["commit"] != release["commit"]):
                 raise ValueError("The target package does not match the approved release")
             files = manifest["files"]
-            if set(sizes) != {"manifest.json", "manifest.ed25519", *(f"project/{name}" for name in files)}:
+            metadata = {"manifest.json"} if git_snapshot else {"manifest.json", "manifest.ed25519"}
+            if set(sizes) != metadata | {f"project/{name}" for name in files}:
                 raise ValueError("The target package is missing an approved file or contains extra files")
             sources = {name: archive.read(f"project/{name}") for name in files}
             if any(digest(content) != files[name] for name, content in sources.items()):
@@ -85,6 +87,16 @@ def read_target_package(payload, sha256, release):
     except (zipfile.BadZipFile, KeyError, UnicodeError, NotImplementedError, RuntimeError):
         raise ValueError("Cannot read the approved target package") from None
     return manifest, sources
+
+
+def verified_dag_paths(manifest, dag_sources):
+    paths = {
+        checksum: path for path, checksum in manifest["files"].items()
+        if re.fullmatch(r"airflow/dags/[^/]+\.py", path)
+    }
+    if set(paths) != set(dag_sources.values()) or len(paths) != len(dag_sources):
+        raise ValueError("Stored DAG sources differ from the approved release plan")
+    return {paths[checksum]: dag for dag, checksum in dag_sources.items()}
 
 
 def prepare(client, stage, tag, manifest_path, configuration, policies, current_values, *, workflow=None, namespace=None):
@@ -95,7 +107,11 @@ def prepare(client, stage, tag, manifest_path, configuration, policies, current_
         request_id, operation = workflow
         if not receipt_id(request_id) or not receipt_id(operation):
             raise ValueError("A managed release requires a request and an operation UUID")
-        result = client.call(f"requests/{request_id}/targets/{targets[stage]}/preflight", {}, release_flow=True)
+        path = f"requests/{request_id}/targets/{targets[stage]}/preflight"
+        result = client.call(path, release_flow=True)
+        legacy = "request" not in result
+        if legacy:
+            result = client.call(path, {}, release_flow=True)
         request = result["request"]
         resource_plan = result["resource_plan"]
         stage_key = resource_plan["stage"]
@@ -105,7 +121,6 @@ def prepare(client, stage, tag, manifest_path, configuration, policies, current_
             raise ValueError("Approve the exact managed release resource plan in Studio before publication")
         verified = {"id": resource_plan["id"], "stage": stage, "env_id": targets[stage],
                     **request["release"], "dag_source_sha256": proof["dag_source_sha256"]}
-        verified["dags"] = result["dags"]
         provenance = {"request_id": request_id, "resource_plan_id": resource_plan["id"], "operation": operation}
         if resource_plan["stage"] != stage:
             # The destination binding was verified by ID. The local adapter uses its configured environment name.
@@ -114,6 +129,12 @@ def prepare(client, stage, tag, manifest_path, configuration, policies, current_
         package = None
         if channel in {"offline", "object_storage"}:
             package = read_target_package(*client.target_package(request_id, targets[stage]), request["release"])
+        elif not legacy:
+            package = read_target_package(
+                *client.target_package(request_id, targets[stage], git_snapshot=True),
+                request["release"], git_snapshot=True,
+            )
+        verified["dags"] = result["dags"] if legacy else verified_dag_paths(package[0], proof["dag_source_sha256"])
         return build_bundle(stage, tag, manifest_path, configuration, verified, policies, current_values,
                             resource_plan=resource_plan, studio_release=provenance, package=package, namespace=namespace)
     if manifest_path is None:
