@@ -35,7 +35,7 @@ def objects(api_ips, control_namespace):
                    roleRef={"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": BROKER})
     yield resource("v1", "ResourceQuota", "preview-job-limit", spec={"hard": {"count/jobs.batch": "6"}})
     yield resource("v1", "ConfigMap", "dag-preview-code",
-                   data={"parse_dag.py": Path(__file__).with_name("parse_dag.py").read_text()})
+                   data={name: Path(__file__).with_name(name).read_text() for name in ("parse_dag.py", "run_draft.py")})
     yield resource("v1", "ConfigMap", BROKER, data={
         name: Path(__file__).with_name(name).read_text() for name in ("preview_broker.py", "render_job.py")
     })
