@@ -13,7 +13,7 @@
       "config": {
         "source": {
           "data_source_name": "rehearsal_db",
-          "sql": "SELECT 1"
+          "sql": "SELECT 15"
         }
       }
     }
