@@ -1,0 +1,17 @@
+version: 2
+models:
+  - name: release_customer_risk
+    description: Current risk classification for each synthetic release-lab customer.
+    columns:
+      - name: customer_id
+        data_tests:
+          - not_null
+          - unique
+      - name: risk_level
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: [low, medium, high]
+      - name: source_system
+        data_tests:
+          - not_null

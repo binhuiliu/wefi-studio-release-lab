@@ -1,1 +1,1 @@
-{"asset_id":"studio-1008","dbt_profile":"release_models","format":1,"kind":"data_model_pipeline","models":["model_pipeline_smoke"],"name":"Release Lab dbt model pipeline","variables":["release_label"]}
+{"asset_id":"studio-1008","dbt_profile":"release_models","format":1,"kind":"data_model_pipeline","models":["model_pipeline_smoke","release_customer_risk"],"name":"Release Lab dbt model pipeline","variables":["release_label"]}
