@@ -210,6 +210,37 @@ class CutoverTests(TestCase):
         self.target.align_studio_dags.assert_called_once()
         self.assertEqual(self.states()[-1], "open")
 
+    def test_new_job_inherits_pause_from_the_same_asset_and_lost_response_rechecks_it(self):
+        self.plan["resource_binding"] = {"id": "plan", "revision": "config"}
+        proof = "a" * 64
+        requests = []
+        expected = {"22": True, "44": False}
+
+        def respond(path, data, **_):
+            if path.endswith("/resume"):
+                requests.append(data)
+                if len(requests) == 1:
+                    raise TimeoutError("Response lost after activation")
+                return {**data, "state": "open"}
+            return {**data, "state": "held", "pending_dispatches": 0, "pending_workflow_runs": 0,
+                    "workflow_activation_sha256": proof, "workflow_jobs": {"22": "new", "44": "added"},
+                    "retiring_workflow_jobs": {"11": "old", "33": "removed"},
+                    "workflow_pause_sources": {"22": "11"}}
+
+        self.studio.call.side_effect = respond
+        self.target.studio_dag_pauses.side_effect = [{"11": True, "33": True}, {"11": True, "33": True}, expected]
+        with self.assertRaisesRegex(TimeoutError, "Response lost"):
+            publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
+        self.target.align_studio_dags.assert_called_once_with({"22": "new", "44": "added"},
+                                                             {"11": "old", "33": "removed"}, 0,
+                                                             incoming_pauses=expected)
+        self.target.manifest.side_effect = ["candidate"]
+        self.target.render.side_effect = ["candidate", "candidate"]
+        result = publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
+        self.assertEqual(result["workflow_pause_states"], expected)
+        self.assertEqual([payload["workflow_pause_states"] for payload in requests], [expected, expected])
+        self.target.studio_dag_pauses.assert_called_with(expected)
+
     def test_unfinished_studio_workflow_aborts_without_activating_new_jobs(self):
         self.plan["resource_binding"] = {"id": "plan", "revision": "config"}
 

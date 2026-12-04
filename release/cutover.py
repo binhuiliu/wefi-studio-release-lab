@@ -72,8 +72,11 @@ with create_session() as db:
         for row in models:
             if row.dag_id in incoming and (not row.is_active or row.next_dagrun_create_after is not None):
                 raise RuntimeError("An incoming Studio DAG is inactive or has an unexpected timed schedule")
-            row.is_paused = row.dag_id in outgoing
-        print(json.dumps({"ready": True}))
+            row.is_paused = incoming_pauses.get(row.dag_id, row.dag_id in outgoing)
+        db.flush()
+        print(json.dumps({"ready": True, "pauses": {
+            row.dag_id: row.is_paused for row in models if row.dag_id in incoming
+        }}))
 """
 
 
@@ -378,15 +381,24 @@ class GkeTarget:
             raise ValueError("Airflow did not read back the requested Studio DAG pauses")
         return actual
 
-    def align_studio_dags(self, incoming, outgoing, timeout):
+    def align_studio_dags(self, incoming, outgoing, timeout, incoming_pauses=None):
         if not all(isinstance(key, str) and re.fullmatch(r"[1-9][0-9]{0,19}", key)
                    for key in [*incoming, *outgoing]) or set(incoming) & set(outgoing):
             raise ValueError("Invalid Studio-managed scheduler jobs")
         if not incoming and not outgoing:
             return
-        code = f"incoming = {sorted(incoming)!r}\noutgoing = {sorted(outgoing)!r}\n" + ALIGN_STUDIO_DAGS
+        pauses = incoming_pauses if incoming_pauses is not None else dict.fromkeys(incoming, False)
+        if set(pauses) != set(incoming) or not all(type(value) is bool for value in pauses.values()):
+            raise ValueError("Invalid incoming Studio DAG pause states")
+        code = (f"incoming = {sorted(incoming)!r}\noutgoing = {sorted(outgoing)!r}\n"
+                f"incoming_pauses = {pauses!r}\n" + ALIGN_STUDIO_DAGS)
         deadline = time.monotonic() + timeout
-        while not self.worker_python(code)["ready"]:
+        while True:
+            observed = self.worker_python(code)
+            if observed["ready"]:
+                if observed["pauses"] != pauses:
+                    raise ValueError("Airflow did not read back the expected incoming pause states")
+                return
             if time.monotonic() >= deadline:
                 raise ValueError("Airflow has not serialized the registered Studio workflow DAGs")
             time.sleep(5)
@@ -436,8 +448,12 @@ def resume_verified(target, studio, plan, active_manifest, candidate, previous, 
     request_id = previous["release_request_id"]
     operation = previous["operation"]
     path = f"requests/{request_id}/targets/{target.environment_id}/resume"
-    response = studio.call(path, {"operation": operation,
-                           "workflow_activation_sha256": previous["workflow_activation_sha256"]}, release_flow=True)
+    activation = {"operation": operation, "workflow_activation_sha256": previous["workflow_activation_sha256"]}
+    if states := previous.get("workflow_pause_states"):
+        if target.studio_dag_pauses(states) != states:
+            raise ValueError("The verified incoming pause states changed before activation could be reconciled")
+        activation["workflow_pause_states"] = states
+    response = studio.call(path, activation, release_flow=True)
     if response["operation"] != operation or response["state"] != "open":
         raise ValueError("Unexpected Studio cutover operation state")
     result = {**previous, "state": "open"}
@@ -588,12 +604,24 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
             raise ValueError("Live Helm release differs from its verified render")
         target.verify(plan)
         activation = held.get("workflow_activation_sha256")
+        resume = {}
         if activation:
-            target.align_studio_dags(held["workflow_jobs"], held["retiring_workflow_jobs"], timeout)
+            incoming, outgoing = held["workflow_jobs"], held["retiring_workflow_jobs"]
+            resume["workflow_activation_sha256"] = activation
+            if sources := held.get("workflow_pause_sources"):
+                previous_pauses = receipt.get("workflow_pauses", {})
+                if set(sources) - incoming.keys() or set(sources.values()) - previous_pauses.keys():
+                    raise ValueError("The Studio release does not match the retiring DAG pause snapshot")
+                states = {job: previous_pauses[sources[job]] if job in sources else False for job in incoming}
+                target.align_studio_dags(incoming, outgoing, timeout, incoming_pauses=states)
+                receipt["workflow_pause_states"] = states
+                resume["workflow_pause_states"] = states
+            else:
+                target.align_studio_dags(incoming, outgoing, timeout)
             receipt["workflow_activation_sha256"] = activation
             receipt["workflow_jobs"] = held["workflow_jobs"]
         checkpoint("verified")
-        gate("resume", **({"workflow_activation_sha256": activation} if activation else {}))
+        gate("resume", **resume)
         checkpoint("open")
         return receipt
 
