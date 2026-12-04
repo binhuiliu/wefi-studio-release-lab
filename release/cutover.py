@@ -440,8 +440,10 @@ class GkeTarget:
 
 def resume_verified(target, studio, plan, active_manifest, candidate, previous, journal):
     binding = plan.get("resource_binding") or {}
+    verified_manifest = previous.get("execution_manifest_sha256")
     if (previous["release"] != plan["release"] or previous.get("resource_plan_id") != binding.get("id")
             or previous.get("resource_config_revision") != binding.get("revision")
+            or (verified_manifest is not None and verified_manifest != digest(active_manifest.encode()))
             or objects(active_manifest) != objects(candidate)):
         raise ValueError("The verified target no longer matches the recorded release")
     target.verify(plan)
@@ -498,6 +500,9 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         }:
             raise ValueError("Studio returned a different environment binding")
         updated_values = {**values, **plan["values_overrides"]}
+        if previous and previous["state"] == "verified":
+            # A lost resume response must reuse the generation already installed.
+            updated_values["generation"] = previous.get("execution_generation", values["generation"])
         proposed.write_bytes(canonical(updated_values))
         resource_binding = plan.get("resource_binding")
         if resource_binding and not target.resource_overlay:
@@ -601,7 +606,8 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         # Unknown or failed cutover leaves the gate held for specific recovery.
         checkpoint("upgrading")
         target.upgrade(proposed)
-        if objects(target.manifest()) != objects(candidate):
+        live_manifest = target.manifest()
+        if objects(live_manifest) != objects(candidate):
             raise ValueError("Live Helm release differs from its verified render")
         target.verify(plan)
         activation = held.get("workflow_activation_sha256")
@@ -621,6 +627,8 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
                 target.align_studio_dags(incoming, outgoing, timeout)
             receipt["workflow_activation_sha256"] = activation
             receipt["workflow_jobs"] = held["workflow_jobs"]
+        receipt["execution_generation"] = updated_values["generation"]
+        receipt["execution_manifest_sha256"] = digest(live_manifest.encode())
         checkpoint("verified")
         gate("resume", **resume)
         checkpoint("open")
