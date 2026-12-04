@@ -1,0 +1,20 @@
+{
+  "asset_id": "studio-1013",
+  "dbt_profile": "release_models",
+  "format": 1,
+  "kind": "data_model_pipeline",
+  "models": [
+    "release_wait_ready",
+    "release_wait_broken"
+  ],
+  "name": "Released dbt mixed-result rehearsal",
+  "schedule": {
+    "cron": "*/4 * * * *",
+    "timezone": "UTC",
+    "end_at": "2026-12-04T09:04:00",
+    "retries": 0,
+    "retry_delay_seconds": 90,
+    "name": "Reviewed build",
+    "dependencies": []
+  }
+}
