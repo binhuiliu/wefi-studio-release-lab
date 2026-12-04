@@ -233,20 +233,38 @@ class TargetBundleTests(TestCase):
         }, "stages": {"production": {"resource_plan_id": plan_id, "approved_by": "fixture-admin",
                                      "dag_source_sha256": verified["dag_source_sha256"]}},
                    "flow": {"transitions": [{"target": "production", "channel": "git"}]}}
-        reply = {"request": receipt, "resource_plan": plan, "dags": verified["dags"]}
+        reply = {"request": receipt, "resource_plan": plan}
         client = Mock()
-        client.call.side_effect = [{"prod": "21"}, reply]
+        client.call.side_effect = [{"prod": "21"}, {"resource_plan": plan}, {**reply, "dags": verified["dags"]}]
         bundle = prepare(client, "prod", "release-managed", expected, config, self.policies, self.values,
                          workflow=(request_id, operation))
         artifact = io.BytesIO()
         recorded = json.loads(expected.read_bytes())
-        with zipfile.ZipFile(artifact, "w") as archive:
-            archive.writestr("manifest.json", expected.read_bytes())
-            archive.writestr("manifest.ed25519", b"verified by Studio")
-            for filename in recorded["files"]:
-                archive.writestr("project/" + filename, Path(filename).read_bytes())
-        archive_bytes = artifact.getvalue()
-        client.target_package.return_value = archive_bytes, digest(archive_bytes)
+        def write_archive(signed):
+            artifact.seek(0)
+            artifact.truncate()
+            with zipfile.ZipFile(artifact, "w") as archive:
+                archive.writestr("manifest.json", expected.read_bytes())
+                if signed:
+                    archive.writestr("manifest.ed25519", b"verified by Studio")
+                for filename in recorded["files"]:
+                    archive.writestr("project/" + filename, Path(filename).read_bytes())
+            payload = artifact.getvalue()
+            return payload, digest(payload)
+
+        git_snapshot = write_archive(False)
+        signed_package = write_archive(True)
+        client.target_package.return_value = git_snapshot
+        client.call.side_effect = [{"prod": "21"}, reply]
+        with patch("manifest.git", side_effect=AssertionError("Unexpected Git lookup")), \
+                patch("target_bundle.git", side_effect=AssertionError("Unexpected Git source lookup")), \
+                patch("target_bundle.subprocess.run", side_effect=AssertionError("Unexpected Git ancestry lookup")):
+            captured = prepare(client, "prod", "release-managed", None, config, self.policies, self.values,
+                               workflow=(request_id, operation))
+        self.assertEqual(captured, bundle)
+        client.target_package.assert_called_once_with(request_id, "21", git_snapshot=True)
+        client.target_package.reset_mock()
+        client.target_package.return_value = signed_package
         receipt["flow"]["transitions"][0]["channel"] = "offline"
         client.call.side_effect = [{"prod": "21"}, reply]
         with patch("manifest.git", side_effect=AssertionError("Unexpected Git lookup")), \
@@ -260,7 +278,7 @@ class TargetBundleTests(TestCase):
         self.assertEqual(bundle["release"]["studio_release"], provenance)
         catalog = json.loads(bundle["configmaps"]["items"][0]["data"]["catalog.json"])
         self.assertEqual(catalog["native.a"]["release"]["studio_release"], provenance)
-        client.call.assert_called_with(f"requests/{request_id}/targets/21/preflight", {}, release_flow=True)
+        client.call.assert_called_with(f"requests/{request_id}/targets/21/preflight", release_flow=True)
         receipt["stages"]["production"].pop("approved_by")
         client.call.side_effect = [{"prod": "21"}, reply]
         with self.assertRaisesRegex(ValueError, "Approve the exact"):
