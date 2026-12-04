@@ -1,0 +1,39 @@
+{
+  "asset_id": "studio-1015",
+  "format": 1,
+  "kind": "advanced_pipeline",
+  "name": "Read-only consumer for release_wait_broken",
+  "nodes": [
+    {
+      "name": "Read-only consumer for release_wait_broken",
+      "node_key": "consume_release_wait_broken",
+      "operator": "SQLOperator",
+      "config": {
+        "source": {
+          "data_source_name": "rehearsal_db",
+          "sql": "SELECT 17"
+        }
+      }
+    }
+  ],
+  "schedule": {
+    "cron": "*/4 * * * *",
+    "timezone": "UTC",
+    "end_at": "2026-12-04T09:04:00",
+    "retries": 0,
+    "retry_delay_seconds": 90,
+    "name": "Wait for release_wait_broken",
+    "dependencies": [
+      {
+        "target_source": "studio",
+        "asset_id": "studio-1013",
+        "schedule_name": "Reviewed build",
+        "node_key": [
+          "release_dbt_model_b4258b7927536fef458438f4828dd118"
+        ],
+        "dependency_mode": "window_all",
+        "timeout": 150
+      }
+    ]
+  }
+}
