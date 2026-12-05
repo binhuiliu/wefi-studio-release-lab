@@ -72,6 +72,23 @@ def resources(environment):
                 "egress": [],
             },
         }
+    if environment == "dev":
+        yield {
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "NetworkPolicy",
+            "metadata": {"name": "dev-trial-fineract-read", "namespace": namespace},
+            "spec": {
+                "podSelector": {"matchLabels": {"app": "release-lab-fineract"}},
+                "policyTypes": ["Ingress"],
+                "ingress": [{
+                    "from": [{"podSelector": {"matchLabels": {
+                        "app.kubernetes.io/name": "studio-execution",
+                        "app.kubernetes.io/instance": namespace,
+                    }}}],
+                    "ports": [{"protocol": "TCP", "port": 8080}],
+                }],
+            },
+        }
 
 
 if __name__ == "__main__":
