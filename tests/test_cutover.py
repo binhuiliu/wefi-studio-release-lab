@@ -6,11 +6,12 @@ import sys
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
-from cutover import CLUSTER_UID, PROJECT, STAGES, GkeTarget, mounted_matches, objects, publish, retain_overlays
+from cutover import CLUSTER_UID, PROJECT, STAGES, GkeTarget, deploy_next, mounted_matches, objects, publish, retain_overlays
 
 
 class TargetBindingTests(TestCase):
@@ -162,6 +163,27 @@ class CutoverTests(TestCase):
             publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
         self.studio.call.assert_not_called()
         self.target.upgrade.assert_not_called()
+
+    def test_automatic_deploy_uses_the_queued_tag_plan_and_operation(self):
+        operation, plan_id, request_id = (str(uuid4()) for _ in range(3))
+        work = {"tag": "release-first", "request_id": request_id, "resource_plan_id": plan_id, "operation": operation}
+        self.plan.update(deployment_mode="automatic", resource_binding={"id": plan_id, "revision": "config"})
+
+        def studio(path, data=None, **options):
+            if path.startswith("automatic-deployment/"):
+                return {"deployment": work}
+            self.assertEqual(data["operation"], operation)
+            if path.endswith("/hold"):
+                self.assertEqual(options["mode"], "automatic")
+                return {**data, "state": "held", "pending_dispatches": 0}
+            return {**data, "state": "open"}
+
+        self.studio.call.side_effect = studio
+        state = self.journal.parent
+        result = deploy_next(self.target, self.studio, ("manifest", "configuration", {}), state, 0)
+        self.assertEqual((result["operation"], result["state"]), (operation, "open"))
+        self.assertTrue((state / f"{operation}.jsonl").is_file())
+        self.target.upgrade.assert_called_once()
 
     def test_scheduled_run_due_during_cutover_aborts_before_mutation(self):
         self.target.airflow_state.return_value["scheduled_soon"] = ["daily"]

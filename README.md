@@ -75,6 +75,13 @@ target's approved Git snapshot, stages and registers any Studio workflows,
 then requests the cutover using the same plan and operation. Studio checks
 the configured deployment window before granting the initial cutover hold.
 
+For the automatic deployment policy, provision the target's assigned Studio
+identity and run the same command with `--apply --deployment-mode automatic`
+and `--automatic-state-directory <persistent-local-directory>`. Studio selects
+the approved request and Tag, so omit `--tag`, `--release-request-id` and
+`--journal`. Add `--poll-interval 30` for a resident runner. Use one persistent
+state directory per target so restarts can reuse the same operation and journal.
+
 For a managed offline or object-storage request, import the signed package
 and approve preflight in Studio. Use the managed request ID and Tag with
 the cutover command. It reads deployment files from the target's verified

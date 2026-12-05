@@ -1,6 +1,7 @@
 """Publish an approved Tag to the isolated GKE UAT or PROD execution target."""
 
 import argparse
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,7 @@ import yaml
 
 from manifest import canonical, digest
 from studio_target import Studio, prepare
-from target_bundle import execution_namespace
+from target_bundle import execution_namespace, receipt_id
 
 CONTEXT = "gke_crested-mercury-472306-u9_us-central1_wefi-autopilot-20261020"
 CLUSTER_UID = "dad6c471-ee5f-45ea-93df-4ba90c1dd99f"
@@ -479,9 +480,12 @@ def append_checkpoint(journal, receipt):
         os.fsync(output.fileno())
 
 
-def publish(target, studio, inputs, journal, *, apply, timeout, release_request_id=None, deployment_mode="manual"):
-    if deployment_mode != "manual" and (deployment_mode != "api" or not release_request_id):
-        raise ValueError("API deployment requires a managed release request")
+def publish(target, studio, inputs, journal, *, apply, timeout, release_request_id=None, deployment_mode="manual",
+            queued_deployment=None):
+    if deployment_mode != "manual" and (deployment_mode not in {"api", "automatic"} or not release_request_id):
+        raise ValueError("Deployment requires a managed release request")
+    if (deployment_mode == "automatic") != (queued_deployment is not None):
+        raise ValueError("Automatic deployment must use a target-issued queue entry")
     target.guard()
     active_manifest = target.manifest()
     values = target.values()
@@ -504,11 +508,17 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
             if (not recoverable or not release_request_id or previous.get("release_request_id") != release_request_id
                     or previous.get("deployment_mode", "manual") != deployment_mode):
                 raise ValueError("Reconcile the existing release journal before retrying")
-        operation = previous["operation"] if previous else str(uuid4())
+        operation = queued_deployment["operation"] if queued_deployment else (
+            previous["operation"] if previous else str(uuid4())
+        )
+        if previous and previous["operation"] != operation:
+            raise ValueError("The automatic operation differs from the local deployment journal")
         workflow = {"workflow": (release_request_id, operation)} if release_request_id else {}
         plan = prepare(studio, target.stage, *inputs, values, namespace=target.namespace, **workflow)
         if plan.get("deployment_mode", "manual") != deployment_mode:
             raise ValueError("The release request requires a different deployment handler")
+        if queued_deployment and (plan.get("resource_binding") or {}).get("id") != queued_deployment["resource_plan_id"]:
+            raise ValueError("The automatic deployment queue no longer matches the approved preflight")
         if {item["metadata"]["labels"]["studio.datastrato.com/environment-id"] for item in plan["configmaps"]["items"]} != {
             target.environment_id
         }:
@@ -536,22 +546,23 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
                    "state": "acquiring"}
         if release_request_id:
             receipt["release_request_id"] = release_request_id
-        if deployment_mode == "api":
+        if deployment_mode != "manual":
             receipt["deployment_mode"] = deployment_mode
         if resource_binding:
             receipt["resource_plan_id"] = resource_binding["id"]
             receipt["resource_config_revision"] = resource_binding["revision"]
         migrations = resource_binding.get("migrations", []) if resource_binding else []
         if previous:
-            if ((not migrations and previous["state"] != "acquiring") or previous["release"] != receipt["release"]
+            if ((not migrations and previous["state"] != "acquiring" and deployment_mode != "automatic")
+                    or previous["release"] != receipt["release"]
                     or previous.get("resource_plan_id") != receipt.get("resource_plan_id")):
                 raise ValueError("The migration journal belongs to a different approved release")
         else:
-            if deployment_mode == "api" and plan.get("managed_workflows"):
+            if deployment_mode != "manual" and plan.get("managed_workflows"):
                 path = f"requests/{release_request_id}/targets/{target.environment_id}"
                 body = {"resource_plan_id": resource_binding["id"]}
                 for action in ("stage-workflows", "register-workflows"):
-                    studio.call(f"{path}/{action}", body, release_flow=True, mode="api")
+                    studio.call(f"{path}/{action}", body, release_flow=True, mode=deployment_mode)
             journal.touch(mode=0o600, exist_ok=False)
         def checkpoint(state):
             receipt["state"] = state
@@ -563,7 +574,7 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
                 body["resource_plan_id"] = resource_binding["id"]
             if release_request_id:
                 path = f"requests/{release_request_id}/targets/{target.environment_id}/{action}"
-                mode = {"mode": "api"} if action == "hold" and deployment_mode == "api" else {}
+                mode = {"mode": deployment_mode} if action == "hold" and deployment_mode != "manual" else {}
                 response = studio.call(path, body, release_flow=True, **mode)
             else:
                 response = studio.call(f"cutover/{target.stage}/{action}", body)
@@ -617,7 +628,7 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
             if busy(target.airflow_state()) or drain_pending(gate("hold")):
                 raise ValueError("New work appeared before Helm activation")
         except Exception:
-            if not migrations:
+            if not migrations and deployment_mode != "automatic":
                 parameters = {"abort": True} if held.get("workflow_activation_sha256") else {}
                 gate("resume", **parameters)
                 if "workflow_pauses" in receipt:
@@ -657,6 +668,26 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         return receipt
 
 
+def deploy_next(target, studio, inputs, state_directory, timeout):
+    target.guard()
+    state_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (state_directory / ".runner.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"state": "runner_busy"}
+        work = studio.call(f"automatic-deployment/{target.environment_id}", {}, release_flow=True)["deployment"]
+        if not work:
+            return {"state": "waiting_for_approved_deployment"}
+        if not all(receipt_id(work.get(field)) for field in ("request_id", "operation", "resource_plan_id")):
+            raise ValueError("Studio did not return a valid automatic deployment identity")
+        return publish(
+            target, studio, (work["tag"], *inputs), state_directory / f"{work['operation']}.jsonl",
+            apply=True, timeout=timeout, release_request_id=work["request_id"], deployment_mode="automatic",
+            queued_deployment=work,
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=STAGES)
@@ -668,7 +699,9 @@ def main():
     parser.add_argument("--post-renderer", type=Path)
     parser.add_argument("--tag")
     parser.add_argument("--release-request-id")
-    parser.add_argument("--deployment-mode", choices=("manual", "api"), default="manual")
+    parser.add_argument("--deployment-mode", choices=("manual", "api", "automatic"), default="manual")
+    parser.add_argument("--automatic-state-directory", type=Path)
+    parser.add_argument("--poll-interval", type=int, help="Repeat automatic target polling at this interval in seconds")
     parser.add_argument("--project-id", type=int, default=PROJECT)
     parser.add_argument("--environment-id")
     parser.add_argument("--namespace")
@@ -687,7 +720,10 @@ def main():
         parser.error("An independent project requires an explicit environment ID")
     target = GkeTarget(args.stage, args.kubeconfig, args.helm, args.chart, args.post_renderer,
                        project_id=args.project_id, environment_id=args.environment_id, namespace=args.namespace)
-    if target.custom_binding and not args.inspect and not args.release_request_id:
+    automatic = args.deployment_mode == "automatic"
+    if args.poll_interval is not None and (not automatic or args.poll_interval < 10 or args.inspect):
+        parser.error("--poll-interval requires automatic deployment and an interval of at least 10 seconds")
+    if target.custom_binding and not args.inspect and not args.release_request_id and not automatic:
         parser.error("An independent target requires a received release request")
     try:
         if args.inspect:
@@ -698,16 +734,33 @@ def main():
             values = target.values()
             result = {"target": target.namespace, "generation": values["generation"], "airflow": state}
         else:
-            if not all((args.chart, args.tag, args.studio_api, args.studio_token_file,
-                        args.configuration, args.policies)) or (args.apply and not args.journal):
+            if not all((args.chart, args.studio_api, args.studio_token_file, args.configuration, args.policies)):
                 parser.error("Publication requires Studio and Helm inputs; --apply also requires --journal")
+            if automatic:
+                if (not args.apply or not args.automatic_state_directory or args.journal
+                        or args.release_request_id or args.tag):
+                    parser.error("Automatic deployment requires --apply and --automatic-state-directory")
+            elif not args.tag or args.apply and not args.journal:
+                parser.error("Publication requires --tag; --apply also requires --journal")
             policies = json.loads(args.policies.read_bytes())
             if not policies or any(p["project_id"] != target.project_id for p in policies.values()):
                 raise ValueError("A native DAG policy belongs to another Studio project")
             studio = Studio(args.studio_api, args.studio_token_file, target.project_id)
-            inputs = args.tag, args.manifest, args.configuration, policies
-            result = publish(target, studio, inputs, args.journal, apply=args.apply, timeout=args.drain_timeout,
-                             release_request_id=args.release_request_id, deployment_mode=args.deployment_mode)
+            inputs = args.manifest, args.configuration, policies
+            if automatic:
+                if args.poll_interval is not None:
+                    while True:
+                        try:
+                            result = deploy_next(target, studio, inputs, args.automatic_state_directory, args.drain_timeout)
+                            print(canonical(result).decode(), end="", flush=True)
+                        except (ValueError, OSError, KeyError) as error:
+                            print(str(error), file=sys.stderr, flush=True)
+                        time.sleep(args.poll_interval)
+                result = deploy_next(target, studio, inputs, args.automatic_state_directory, args.drain_timeout)
+            else:
+                result = publish(target, studio, (args.tag, *inputs), args.journal, apply=args.apply,
+                                 timeout=args.drain_timeout, release_request_id=args.release_request_id,
+                                 deployment_mode=args.deployment_mode)
         print(canonical(result).decode(), end="")
     except (ValueError, OSError, KeyError) as error:
         parser.exit(1, f"{error}\n")
