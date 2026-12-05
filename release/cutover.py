@@ -675,11 +675,15 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         if activation:
             incoming, outgoing = held["workflow_jobs"], held["retiring_workflow_jobs"]
             resume["workflow_activation_sha256"] = activation
-            if sources := held.get("workflow_pause_sources"):
+            sources = held.get("workflow_pause_sources", {})
+            overrides = held.get("workflow_pause_overrides", {})
+            if sources or overrides:
                 previous_pauses = receipt.get("workflow_pauses", {})
-                if set(sources) - incoming.keys() or set(sources.values()) - previous_pauses.keys():
+                if ((sources.keys() | overrides.keys()) - incoming.keys()
+                        or set(sources.values()) - previous_pauses.keys()):
                     raise ValueError("The Studio release does not match the retiring DAG pause snapshot")
                 states = {job: previous_pauses[sources[job]] if job in sources else False for job in incoming}
+                states.update(overrides)
                 target.align_studio_dags(incoming, outgoing, timeout, incoming_pauses=states)
                 receipt["workflow_pause_states"] = states
                 resume["workflow_pause_states"] = states
