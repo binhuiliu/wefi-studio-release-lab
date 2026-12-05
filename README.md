@@ -94,3 +94,20 @@ Scheduler and Worker mounts before resuming through the Studio cutover API
 with the operation UUID from the journal and the original operator account.
 For an intentional rollback, use the older approved Tag and manifest with
 the current environment configuration.
+
+### 跨控制面自动发布的内部 HTTPS
+
+`lab/render_release_peer.py` 为自用 GKE 的 `studio-qa-control` 和
+`studio-release-lab-target` 各生成一个 ClusterIP 入口。源控制面开放签名验收回执，
+独立目标开放签名 Git 交付凭证。两边只允许对方命名空间的 Studio API Pod 访问各自的 POST 路径。
+
+部署前在相应命名空间准备名为 `studio-release-peer` 的 TLS Secret。证书 SAN
+使用 `studio-release-peer.<命名空间>.svc.cluster.local`。在 Studio API 挂载对端
+CA 的公开证书，通过 `STUDIO_RELEASE_PEER_CA_BUNDLES` 配置
+`{"studio-release-peer.<对端命名空间>.svc.cluster.local:8443":"/挂载目录/ca.crt"}`。
+设置目标登记对应的签名交付地址和回执返回地址后，先验证连接使用预期的 CA 和主机名，
+再用已审批的演练发布请求验证 Git 接收和回执入库。Git 仓库不保存证书私钥或签名密钥。
+
+```sh
+python3 lab/render_release_peer.py studio-release-lab-target --image "$PINNED_STUDIO_WEB_IMAGE"
+```
