@@ -13,6 +13,7 @@ import ssl
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+from uuid import UUID
 
 from render_job import AIRFLOW_IMAGE
 
@@ -21,6 +22,7 @@ TRIAL = re.compile(r"dag-trial-[0-9a-f]{32}")
 REQUEST_ID = re.compile(r"[0-9a-f]{32}")
 PROJECT = re.compile(r"[1-9][0-9]{0,18}")
 DAG_ID = re.compile(r"native\.[A-Za-z0-9_.-]{1,200}")
+INPUT_ALIAS = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,127}")
 TOKEN_DIR = Path("/var/run/secrets/kubernetes.io/serviceaccount")
 MAX_SOURCE = 64 * 1024
 MAX_REPLY = 1024 * 1024
@@ -102,6 +104,21 @@ def job_spec(name, project, dag, source):
     }
 
 
+def validate_trial_inputs(inputs):
+    if not isinstance(inputs, dict) or set(inputs) - {"revision", "postgres", "services"}:
+        raise ValueError
+    UUID(inputs["revision"])
+    postgres = inputs["postgres"]
+    services = inputs.get("services", {})
+    if (not isinstance(postgres, dict) or not isinstance(services, dict)
+            or not 1 <= len(postgres) + len(services) <= 4
+            or not all(INPUT_ALIAS.fullmatch(alias) for alias in (*postgres, *services))
+            or not all(isinstance(rows, list) for rows in postgres.values())
+            or not all(isinstance(sample, dict) for sample in services.values())
+            or len(json.dumps(inputs, ensure_ascii=False, allow_nan=False).encode()) > 32768):
+        raise ValueError
+
+
 def trial_spec(name, project, environment, dag, source, business_date, inputs=None, actor=None):
     job = job_spec(name, project, dag, source)
     job["metadata"]["labels"]["studio-trial-environment"] = environment
@@ -119,12 +136,12 @@ def trial_spec(name, project, environment, dag, source, business_date, inputs=No
         job["metadata"]["annotations"]["studio-trial-actor"] = actor
     if inputs is not None:
         encoded = json.dumps(inputs, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        aliases = json.dumps(sorted(inputs["postgres"]))
+        aliases = json.dumps(sorted(set(inputs["postgres"]) | set(inputs.get("services", {}))))
         job["metadata"]["annotations"].update({
             "studio-trial-configuration": inputs["revision"],
             "studio-trial-inputs": aliases,
         })
-        container["env"].append({"name": "STUDIO_TRIAL_POSTGRES_INPUT", "value": encoded})
+        container["env"].append({"name": "STUDIO_TRIAL_INPUT_VALUES", "value": encoded})
     return job
 
 
@@ -215,13 +232,8 @@ class Handler(BaseHTTPRequestHandler):
                 actor = self.headers.get("X-Studio-Trial-Actor")
                 if (actor is not None and not PROJECT.fullmatch(actor)) or (inputs is not None and actor is None):
                     raise ValueError
-                if inputs is not None and (
-                    not isinstance(inputs, dict) or set(inputs) != {"revision", "postgres"}
-                    or not re.fullmatch(r"[a-f0-9-]{36}", inputs["revision"])
-                    or not isinstance(inputs["postgres"], dict) or not 1 <= len(inputs["postgres"]) <= 4
-                    or len(json.dumps(inputs, ensure_ascii=False).encode()) > 32768
-                ):
-                    raise ValueError
+                if inputs is not None:
+                    validate_trial_inputs(inputs)
 
                 if (not PROJECT.fullmatch(environment) or not REQUEST_ID.fullmatch(identity)
                         or date.fromisoformat(business_date).isoformat() != business_date):
