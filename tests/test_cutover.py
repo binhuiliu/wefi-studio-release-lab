@@ -283,6 +283,22 @@ class CutoverTests(TestCase):
         self.assertEqual(calls, [({"11": "old"},), ({"11": "old"}, {"11": True}), ({"11": False}, {"11": False})])
         self.target.upgrade.assert_not_called()
 
+    def test_target_policy_pauses_new_workflows_and_overrides_inherited_state(self):
+        self.plan["resource_binding"] = {"id": "plan", "revision": "config"}
+        self.target.studio_dag_pauses.return_value = {"11": True}
+        self.studio.call.side_effect = lambda path, data, **_: {
+            **data, "state": "open" if path.endswith("resume") else "held", "pending_dispatches": 0,
+            "workflow_activation_sha256": "a" * 64, "workflow_jobs": {"22": "new", "23": "new"},
+            "retiring_workflow_jobs": {"11": "old"}, "workflow_pause_sources": {"22": "11"},
+            "workflow_pause_overrides": {"22": False, "23": True},
+        }
+        publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
+        states = {"22": False, "23": True}
+        self.target.align_studio_dags.assert_called_once_with(
+            {"22": "new", "23": "new"}, {"11": "old"}, 0, incoming_pauses=states,
+        )
+        self.assertEqual(self.studio.call.call_args.args[1]["workflow_pause_states"], states)
+
     def test_retry_after_lost_activation_response_only_reopens_the_verified_release(self):
         self.plan["resource_binding"] = {"id": "plan", "revision": "config"}
         proof = "a" * 64
