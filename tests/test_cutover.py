@@ -67,7 +67,8 @@ class RuntimeOverlayTests(TestCase):
             self.assertEqual((Path(apply) / "active.yaml").read_text(), "apply")
 
     def test_cutover_preserves_reviewed_images_and_dp_log_service(self):
-        log_host = {"name": "STUDIO_NATIVE_WORKSPACE_LOG_HOST", "value": "worker.uat.svc.cluster.local"}
+        log_host = {"name": "STUDIO_NATIVE_WORKSPACE_LOG_HOST", "value": "worker.sit.svc.cluster.local"}
+        log_port = {"name": "STUDIO_NATIVE_WORKSPACE_LOG_PORT", "value": "8793"}
 
         def manifest(tag):
             def workload(name, containers):
@@ -81,20 +82,25 @@ class RuntimeOverlayTests(TestCase):
                           for name in ("agent", "dp-server", "scheduler", "worker")]
             containers[1]["env"] = [{"name": "POD_NAME", "value": tag}]
             if tag == "active":
-                containers[1]["env"].append(log_host)
-            return yaml.safe_dump_all([
-                workload("studio-execution", containers),
-                workload("studio-execution-native-worker", [{"name": "worker", "image": f"native:{tag}"}]),
-            ])
+                containers[1]["env"].extend([log_host, log_port])
+            native = workload("studio-execution-native-worker", [{"name": "worker", "image": f"native:{tag}"}])
+            native["spec"]["template"]["metadata"] = {"labels": {"studio-release-lab-worker": "sit"}} if tag == "active" else {}
+            webserver = workload("studio-execution-native-webserver", [{"name": "webserver", "image": f"webserver:{tag}"}])
+            webserver["kind"] = "Deployment"
+            return yaml.safe_dump_all([workload("studio-execution", containers), native, webserver])
 
         merged = objects(retain_overlays(manifest("active"), manifest("chart")))
         containers = merged["StatefulSet", "studio-execution"]["spec"]["template"]["spec"]["containers"]
         self.assertEqual([c["image"] for c in containers], [
             "agent:chart", "dp-server:active", "scheduler:active", "worker:active",
         ])
-        self.assertEqual(containers[1]["env"], [{"name": "POD_NAME", "value": "chart"}, log_host])
+        self.assertEqual(containers[1]["env"], [{"name": "POD_NAME", "value": "chart"}, log_host, log_port])
         native = merged["StatefulSet", "studio-execution-native-worker"]["spec"]["template"]["spec"]["containers"]
         self.assertEqual([c["image"] for c in native], ["native:active"])
+        worker_template = merged["StatefulSet", "studio-execution-native-worker"]["spec"]["template"]
+        self.assertEqual(worker_template["metadata"]["labels"]["studio-release-lab-worker"], "sit")
+        webserver = merged["Deployment", "studio-execution-native-webserver"]["spec"]["template"]["spec"]["containers"][0]
+        self.assertEqual(webserver["image"], "webserver:active")
 
     def test_preserves_only_laboratory_service_profile_mounts(self):
         def render(active):

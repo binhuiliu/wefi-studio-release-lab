@@ -182,8 +182,8 @@ def retain_overlays(active_manifest, rendered_manifest, resource_overlay=None):
     active = objects(active_manifest)
     rendered = objects(rendered_manifest)
 
-    def get_container(manifest, workload, name):
-        workload_spec = manifest[("StatefulSet", workload)]["spec"]["template"]["spec"]
+    def get_container(manifest, workload, name, kind="StatefulSet"):
+        workload_spec = manifest[(kind, workload)]["spec"]["template"]["spec"]
         return next(container for container in workload_spec["containers"] if container["name"] == name)
 
     for workload, name, field in (("studio-execution", "dp-server", "image"),
@@ -195,8 +195,20 @@ def retain_overlays(active_manifest, rendered_manifest, resource_overlay=None):
         after = get_container(rendered, workload, name)
         if field in before:
             after[field] = before[field]
+    webserver = "studio-execution-native-webserver"
+    if ("Deployment", webserver) in active and ("Deployment", webserver) in rendered:
+        before = get_container(active, webserver, "webserver", kind="Deployment")
+        after = get_container(rendered, webserver, "webserver", kind="Deployment")
+        after["image"] = before["image"]
+    worker_key = ("StatefulSet", "studio-execution-native-worker")
+    worker_label = "studio-release-lab-worker"
+    old_labels = active[worker_key]["spec"]["template"].get("metadata", {}).get("labels", {})
+    if worker_label in old_labels:
+        template = rendered[worker_key]["spec"]["template"]
+        template.setdefault("metadata", {}).setdefault("labels", {})[worker_label] = old_labels[worker_label]
     profile_env = "STUDIO_DEV_TRIAL_SERVICE_PROFILES_FILE"
-    configured_dp_env = {"STUDIO_NATIVE_WORKSPACE_LOG_HOST", "RECURVE_HOME", "RECURVE__ENVIRONMENT_ID", profile_env}
+    configured_dp_env = {"STUDIO_NATIVE_WORKSPACE_LOG_HOST", "STUDIO_NATIVE_WORKSPACE_LOG_PORT",
+                         "RECURVE_HOME", "RECURVE__ENVIRONMENT_ID", profile_env}
     active_dp = get_container(active, "studio-execution", "dp-server")
     approved = [env for env in active_dp.get("env", []) if env["name"] in configured_dp_env]
     if approved:
