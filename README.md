@@ -12,7 +12,8 @@ For local verification, install `requirements.lock` under Python 3.11 and use a 
 Read-only Git credentials and target secrets are provisioned separately. Keep all real credentials and customer source files outside this repository.
 
 For GKE preflight, `python lab/render_kubernetes.py dev` renders only the
-internal mock services. Use `uat` or `prod` for the other lab targets. Each
+internal mock services. Use the local environment name, such as `sit`, `uat`,
+or `prod`, for the other lab targets. Each
 fixture expects its own namespace, pre-provisioned Secrets and task Pods in
 that namespace labeled `studio-release-lab-worker=<environment>`. Operation
 receipts are in memory, so start a fresh test after a mock restart and never
