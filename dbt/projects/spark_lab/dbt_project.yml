@@ -1,0 +1,4 @@
+name: studio_release_spark_lab
+version: 1.0.0
+config-version: 2
+profile: studio_release
