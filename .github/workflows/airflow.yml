@@ -27,6 +27,7 @@ jobs:
         if: matrix.case == 'success'
         run: |
           python -m unittest discover -s tests -p test_parse_dag.py
+          python -m unittest discover -s tests -p test_draft_trial.py
           python -m unittest discover -s tests -p test_target_bundle.py
           python -m unittest discover -s tests -p test_cutover.py
         env:
