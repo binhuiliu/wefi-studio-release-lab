@@ -188,13 +188,22 @@ def retain_overlays(active_manifest, rendered_manifest, resource_overlay=None):
         after = get_container(rendered, workload, name)
         if field in before:
             after[field] = before[field]
-    configured_dp_env = {"STUDIO_NATIVE_WORKSPACE_LOG_HOST", "RECURVE_HOME", "RECURVE__ENVIRONMENT_ID"}
+    profile_env = "STUDIO_DEV_TRIAL_SERVICE_PROFILES_FILE"
+    configured_dp_env = {"STUDIO_NATIVE_WORKSPACE_LOG_HOST", "RECURVE_HOME", "RECURVE__ENVIRONMENT_ID", profile_env}
     active_dp = get_container(active, "studio-execution", "dp-server")
     approved = [env for env in active_dp.get("env", []) if env["name"] in configured_dp_env]
     if approved:
         dp = get_container(rendered, "studio-execution", "dp-server")
         names = {env["name"] for env in approved}
         dp["env"] = [env for env in dp.get("env", []) if env["name"] not in names] + approved
+        if profile_env in names:
+            profile_volumes = {"dev-trial-profile", "dev-trial-fineract-key"}
+            active_spec = active["StatefulSet", "studio-execution"]["spec"]["template"]["spec"]
+            rendered_spec = rendered["StatefulSet", "studio-execution"]["spec"]["template"]["spec"]
+            for before, after, field in ((active_dp, dp, "volumeMounts"), (active_spec, rendered_spec, "volumes")):
+                after[field] = [item for item in after.get(field, []) if item["name"] not in profile_volumes] + [
+                    item for item in before.get(field, []) if item["name"] in profile_volumes
+                ]
     worker = native_worker(rendered)
     active_worker = native_worker(active)
     if resource_overlay is None:
