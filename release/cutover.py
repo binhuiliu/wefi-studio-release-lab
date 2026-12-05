@@ -479,7 +479,9 @@ def append_checkpoint(journal, receipt):
         os.fsync(output.fileno())
 
 
-def publish(target, studio, inputs, journal, *, apply, timeout, release_request_id=None):
+def publish(target, studio, inputs, journal, *, apply, timeout, release_request_id=None, deployment_mode="manual"):
+    if deployment_mode != "manual" and (deployment_mode != "api" or not release_request_id):
+        raise ValueError("API deployment requires a managed release request")
     target.guard()
     active_manifest = target.manifest()
     values = target.values()
@@ -499,11 +501,14 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
                 recoverable = previous.get("release_request_id") == release_request_id and bool(
                     previous.get("workflow_activation_sha256")
                 )
-            if not recoverable or not release_request_id or previous.get("release_request_id") != release_request_id:
+            if (not recoverable or not release_request_id or previous.get("release_request_id") != release_request_id
+                    or previous.get("deployment_mode", "manual") != deployment_mode):
                 raise ValueError("Reconcile the existing release journal before retrying")
         operation = previous["operation"] if previous else str(uuid4())
         workflow = {"workflow": (release_request_id, operation)} if release_request_id else {}
         plan = prepare(studio, target.stage, *inputs, values, namespace=target.namespace, **workflow)
+        if plan.get("deployment_mode", "manual") != deployment_mode:
+            raise ValueError("The release request requires a different deployment handler")
         if {item["metadata"]["labels"]["studio.datastrato.com/environment-id"] for item in plan["configmaps"]["items"]} != {
             target.environment_id
         }:
@@ -531,6 +536,8 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
                    "state": "acquiring"}
         if release_request_id:
             receipt["release_request_id"] = release_request_id
+        if deployment_mode == "api":
+            receipt["deployment_mode"] = deployment_mode
         if resource_binding:
             receipt["resource_plan_id"] = resource_binding["id"]
             receipt["resource_config_revision"] = resource_binding["revision"]
@@ -540,6 +547,11 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
                     or previous.get("resource_plan_id") != receipt.get("resource_plan_id")):
                 raise ValueError("The migration journal belongs to a different approved release")
         else:
+            if deployment_mode == "api" and plan.get("managed_workflows"):
+                path = f"requests/{release_request_id}/targets/{target.environment_id}"
+                body = {"resource_plan_id": resource_binding["id"]}
+                for action in ("stage-workflows", "register-workflows"):
+                    studio.call(f"{path}/{action}", body, release_flow=True, mode="api")
             journal.touch(mode=0o600, exist_ok=False)
         def checkpoint(state):
             receipt["state"] = state
@@ -551,7 +563,8 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
                 body["resource_plan_id"] = resource_binding["id"]
             if release_request_id:
                 path = f"requests/{release_request_id}/targets/{target.environment_id}/{action}"
-                response = studio.call(path, body, release_flow=True)
+                mode = {"mode": "api"} if action == "hold" and deployment_mode == "api" else {}
+                response = studio.call(path, body, release_flow=True, **mode)
             else:
                 response = studio.call(f"cutover/{target.stage}/{action}", body)
             if response["operation"] != operation or response["state"] != ("held" if action == "hold" else "open"):
@@ -655,6 +668,7 @@ def main():
     parser.add_argument("--post-renderer", type=Path)
     parser.add_argument("--tag")
     parser.add_argument("--release-request-id")
+    parser.add_argument("--deployment-mode", choices=("manual", "api"), default="manual")
     parser.add_argument("--project-id", type=int, default=PROJECT)
     parser.add_argument("--environment-id")
     parser.add_argument("--namespace")
@@ -693,7 +707,7 @@ def main():
             studio = Studio(args.studio_api, args.studio_token_file, target.project_id)
             inputs = args.tag, args.manifest, args.configuration, policies
             result = publish(target, studio, inputs, args.journal, apply=args.apply, timeout=args.drain_timeout,
-                             release_request_id=args.release_request_id)
+                             release_request_id=args.release_request_id, deployment_mode=args.deployment_mode)
         print(canonical(result).decode(), end="")
     except (ValueError, OSError, KeyError) as error:
         parser.exit(1, f"{error}\n")
