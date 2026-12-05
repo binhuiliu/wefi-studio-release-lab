@@ -69,6 +69,15 @@ the mounted catalog and source bytes in both Scheduler and Worker. Studio
 resumes after those checks and the read-only mock connectivity checks pass.
 Activate and manually trigger the first PROD rehearsal separately.
 
+For a managed intermediate environment, pass its local namespace name and
+explicit Studio environment ID. For example, `release/cutover.py sit` uses
+`studio-release-lab-sit` by default. Set `environment` to `sit` in the
+target configuration, pass `--environment-id`, and supply its approved
+`--release-request-id` for manual or API deployment. The namespace must
+carry matching project and environment labels. The flow's stage key can
+differ from the local namespace name. The runner fetches the approved
+preflight and the captured Git snapshot using the environment ID.
+
 When a managed target uses the API deployment policy, pass its
 `--release-request-id` and `--deployment-mode api`. The runner uses the
 target's approved Git snapshot, stages and registers any Studio workflows,

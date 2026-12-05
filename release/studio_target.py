@@ -100,15 +100,16 @@ def verified_dag_paths(manifest, dag_sources):
     return {paths[checksum]: dag for dag, checksum in dag_sources.items()}
 
 
-def prepare(client, stage, tag, manifest_path, configuration, policies, current_values, *, workflow=None, namespace=None):
-    targets = client.call("targets")
-    if not targets.get(stage):
+def prepare(client, stage, tag, manifest_path, configuration, policies, current_values, *, workflow=None,
+            namespace=None, environment_id=None):
+    target_env = environment_id if workflow and environment_id else client.call("targets").get(stage)
+    if not target_env:
         raise ValueError("Studio project is not bound to this environment")
     if workflow:
         request_id, operation = workflow
         if not receipt_id(request_id) or not receipt_id(operation):
             raise ValueError("A managed release requires a request and an operation UUID")
-        path = f"requests/{request_id}/targets/{targets[stage]}/preflight"
+        path = f"requests/{request_id}/targets/{target_env}/preflight"
         result = client.call(path, release_flow=True)
         legacy = "request" not in result
         if legacy:
@@ -117,10 +118,11 @@ def prepare(client, stage, tag, manifest_path, configuration, policies, current_
         resource_plan = result["resource_plan"]
         stage_key = resource_plan["stage"]
         proof = request["stages"].get(stage_key, {})
-        if (request["id"] != request_id or proof.get("resource_plan_id") != resource_plan["id"]
+        if (request["id"] != request_id or resource_plan.get("env_id") != target_env
+                or proof.get("resource_plan_id") != resource_plan["id"]
                 or not proof.get("approved_by")):
             raise ValueError("Approve the exact managed release resource plan in Studio before publication")
-        verified = {"id": resource_plan["id"], "stage": stage, "env_id": targets[stage],
+        verified = {"id": resource_plan["id"], "stage": stage, "env_id": target_env,
                     **request["release"], "dag_source_sha256": proof["dag_source_sha256"]}
         provenance = {"request_id": request_id, "resource_plan_id": resource_plan["id"], "operation": operation}
         if resource_plan["stage"] != stage:
@@ -130,10 +132,10 @@ def prepare(client, stage, tag, manifest_path, configuration, policies, current_
         channel = policy["channel"]
         package = None
         if channel in {"offline", "object_storage"}:
-            package = read_target_package(*client.target_package(request_id, targets[stage]), request["release"])
+            package = read_target_package(*client.target_package(request_id, target_env), request["release"])
         elif not legacy:
             package = read_target_package(
-                *client.target_package(request_id, targets[stage], git_snapshot=True),
+                *client.target_package(request_id, target_env, git_snapshot=True),
                 request["release"], git_snapshot=True,
             )
         verified["dags"] = result["dags"] if legacy else verified_dag_paths(package[0], proof["dag_source_sha256"])
@@ -150,7 +152,7 @@ def prepare(client, stage, tag, manifest_path, configuration, policies, current_
         raise ValueError("Target configuration does not match the approved stage")
     reference = {field: snapshot[field] for field in ("tag", "commit", "manifest_sha256")}
     verified = client.call(f"preflight/{stage}", reference)
-    if verified.get("env_id") != targets[stage]:
+    if verified.get("env_id") != target_env:
         raise ValueError("Studio target changed while checking the release")
     approved = client.call("promotion-check/prod", reference) if stage == "prod" else None
     files = json.loads(manifest_path.read_bytes())["files"]
