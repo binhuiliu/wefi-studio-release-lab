@@ -121,12 +121,18 @@ def prepare_resource_binding(stage, snapshot, verified, files, plan, *, managed=
                               status == "after_migration" and read_tables[name] in migration_sources
                         ) for name, status in read_checks.items())):
         raise ValueError("Rehearsal source tables require a verified read check in the approved target")
-    if migrations:
-        if (not managed or any(row.get("dialect") != "postgres" for row in migrations)
-                or {row["logical_target"] for row in migrations} != set(tables)):
-            raise ValueError("Rehearsal migrations require an approved managed PostgreSQL target")
-    elif tables:
-        raise ValueError("Rehearsal write tables require an approved release migration")
+    migration_targets = {row["logical_target"] for row in migrations}
+    if migrations and (not managed or any(row.get("dialect") != "postgres" for row in migrations)
+                       or not migration_targets <= tables.keys()):
+        raise ValueError("Rehearsal migrations require an approved managed PostgreSQL target")
+    model_outputs = {
+        name for workflow in resources.get("studio_workflows", []) if (project := workflow.get("dbt_project"))
+        for name, table in project.get("write_tables", {}).items()
+        if table == tables.get(name) and table["connection"] == project["connection"]
+        and table["table"] in workflow["models"]
+    }
+    if tables.keys() - migration_targets and (not managed or tables.keys() - migration_targets - model_outputs):
+        raise ValueError("Rehearsal write tables require an approved migration or managed dbt model output")
     if {row["connection"] for row in [*tables.values(), *read_tables.values(), *profiles.values()]} != set(connections):
         raise ValueError("The rehearsal connections must match the verified source and target tables")
     endpoint = f"http://release-lab-fineract.{execution_namespace(stage, namespace)}.svc.cluster.local:8080"

@@ -97,6 +97,20 @@ class TargetBundleTests(TestCase):
         files = {"studio/release-resources.json": "c" * 64}
         binding = prepare_resource_binding("uat", source, {"env_id": "842"}, files, plan, managed=True)
         self.assertEqual(binding["read_checks"], {"ods.customer": "after_migration"})
+        resources = plan["resources"]
+        spark_output = {"connection": "spark_db", "table": "spark_result", "schema": "spark_uat"}
+        resources["connections"]["spark_db"] = {"connection_id": "45"}
+        resources["dbt_profiles"]["spark_models"] = {"target": "uat", "connection": "spark_db"}
+        resources["write_tables"]["ads.spark_result"] = spark_output
+        spark_project = {"profile": "spark_models", "target": "uat", "connection": "spark_db",
+                         "write_tables": {"ads.spark_result": spark_output}}
+        resources["studio_workflows"].append({"models": ["spark_result"], "dbt_project": spark_project})
+        binding = prepare_resource_binding("uat", source, {"env_id": "842"}, files, plan, managed=True)
+        self.assertEqual([item["id"] for item in binding["migrations"]], ["create"])
+        spark_project["write_tables"] = {}
+        with self.assertRaisesRegex(ValueError, "approved migration or managed dbt model output"):
+            prepare_resource_binding("uat", source, {"env_id": "842"}, files, plan, managed=True)
+        spark_project["write_tables"] = {"ads.spark_result": spark_output}
         plan["resources"]["read_tables"]["ods.customer"] = {**target, "schema": "other"}
         with self.assertRaisesRegex(ValueError, "verified read check"):
             prepare_resource_binding("uat", source, {"env_id": "842"}, files, plan, managed=True)
