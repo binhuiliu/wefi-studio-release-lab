@@ -53,6 +53,20 @@ class TargetBindingTests(TestCase):
                     former_target.guard()
 
 
+class NativePoolTests(TestCase):
+    def test_checks_target_pools_once_and_reports_missing_and_disabled(self):
+        target = GkeTarget("uat", "kubeconfig", "helm", "chart")
+        catalog = {"native.first": {"pool": "ready"}, "native.second": {"pool": "ready"},
+                   "native.third": {"pool": "disabled"}, "native.fourth": {"pool": "missing"}}
+        plan = {"configmaps": {"items": [{"data": {"catalog.json": json.dumps(catalog)}}]}}
+        with patch.object(target, "worker_python", return_value={"ready": -1, "disabled": 0}) as query:
+            with self.assertRaisesRegex(ValueError, "missing or disabled on target: disabled, missing"):
+                target.verify_native_pools(plan)
+            query.assert_called_once()
+            self.assertEqual(query.call_args.kwargs, {"scheduler": True})
+            self.assertIn("required_pools = ['disabled', 'missing', 'ready']", query.call_args.args[0])
+
+
 class RuntimeOverlayTests(TestCase):
     def test_preview_and_apply_can_reuse_the_same_target_without_a_stale_renderer(self):
         target = GkeTarget("uat", "kubeconfig", "helm", "chart")
@@ -168,6 +182,7 @@ class CutoverTests(TestCase):
                          "validated")
         self.target.apply_maps.assert_called_once_with(self.plan, dry_run=True)
         self.target.upgrade.assert_not_called()
+        self.target.verify_native_pools.assert_called_once_with(self.plan)
         self.studio.call.assert_not_called()
         self.assertFalse(self.journal.exists())
 

@@ -49,6 +49,19 @@ print(json.dumps({"active_runs": active, "active_tasks": tasks,
                   "scheduled_soon": [name for name, date in scheduled if date <= cutoff]}))
 """
 
+AIRFLOW_POOLS = """
+import json, os
+from pathlib import Path
+for filename in ("STUDIO_AIRFLOW_ENV_FILE", "STUDIO_AIRFLOW_SETTINGS_FILE"):
+    values = json.loads(Path(os.environ[filename]).read_text())
+    os.environ.update({key: value for key, value in values.items() if key.startswith("AIRFLOW__")})
+from airflow.models import Pool
+from airflow.utils.session import create_session
+with create_session() as db:
+    rows = db.query(Pool.pool, Pool.slots).filter(Pool.pool.in_(required_pools)).all()
+print(json.dumps(dict(rows)))
+"""
+
 ALIGN_STUDIO_DAGS = """
 import json, os
 from pathlib import Path
@@ -445,6 +458,16 @@ class GkeTarget:
                 raise ValueError("Airflow has not serialized the registered Studio workflow DAGs")
             time.sleep(5)
 
+    def verify_native_pools(self, plan):
+        catalog = json.loads(plan["configmaps"]["items"][0]["data"]["catalog.json"])
+        required_pools = sorted({policy["pool"] for policy in catalog.values()})
+        if not required_pools:
+            return
+        slots = self.worker_python(f"required_pools = {required_pools!r}\n" + AIRFLOW_POOLS, scheduler=True)
+        unavailable = [name for name in required_pools if slots.get(name, 0) == 0]
+        if unavailable:
+            raise ValueError("Native DAG pools missing or disabled on target: " + ", ".join(unavailable))
+
     def verify_bindings(self):
         check = "import os\nos.environ['STUDIO_MOCK_BINDING_NAMESPACE'] = " + repr(self.namespace) + "\n" + MOCK_BINDINGS
         if self.worker_python(check) != {"fineract": True, "dfbm": True}:
@@ -579,6 +602,7 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
             expected_changes(active_manifest, candidate, values, plan)
             target.apply_maps(plan, dry_run=True)
         target.verify_bindings()
+        target.verify_native_pools(plan)
         if not apply:
             return {"state": "validated", "release": plan["release"]}
 
