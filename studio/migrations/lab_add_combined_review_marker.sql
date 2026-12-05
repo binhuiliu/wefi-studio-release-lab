@@ -1,0 +1,1 @@
+ALTER TABLE {{ target_table }} ADD COLUMN review_marker BIGINT

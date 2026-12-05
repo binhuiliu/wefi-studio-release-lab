@@ -6,18 +6,20 @@
       "connection": "rehearsal_db",
       "table": "lab_git_review_customer"
     },
-    "ods.release_input": {
-      "connection": "rehearsal_read_db",
-      "table": "release_input"
-    },
     "ods.release_customer": {
       "connection": "rehearsal_db",
       "table": "release_customer"
+    },
+    "ods.release_input": {
+      "connection": "rehearsal_read_db",
+      "table": "release_input"
     }
   },
   "execution_identity": false,
   "format": 1,
-  "read_tables": ["ods.release_input"],
+  "read_tables": [
+    "ods.release_input"
+  ],
   "secrets": [],
   "services": [
     "fineract_api"
@@ -98,6 +100,33 @@
       "depends_on": [],
       "file": "studio/migrations/create_release_customer.sql",
       "target": "ods.release_customer"
+    },
+    "lab_add_combined_review_marker": {
+      "after": [
+        {
+          "name": "customer_id",
+          "nullable": false,
+          "type": "BIGINT"
+        },
+        {
+          "name": "review_marker",
+          "nullable": true,
+          "type": "BIGINT"
+        }
+      ],
+      "before": [
+        {
+          "name": "customer_id",
+          "nullable": false,
+          "type": "BIGINT"
+        }
+      ],
+      "depends_on": [
+        "lab_git_review_customer"
+      ],
+      "file": "studio/migrations/lab_add_combined_review_marker.sql",
+      "risk": "standard",
+      "target": "ods.lab_git_review_customer"
     },
     "lab_git_review_customer": {
       "after": [
