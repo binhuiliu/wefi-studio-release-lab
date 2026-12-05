@@ -1,0 +1,1 @@
+{"asset_id":"studio-1016","dbt_profile":"release_spark_models","dbt_project":"spark_lab","format":1,"kind":"data_model_pipeline","models":["spark_release_catalog_probe"],"name":"Release Lab Spark catalog model","variables":[]}

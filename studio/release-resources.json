@@ -1,6 +1,6 @@
 {
   "connections": [],
-  "dbt_profiles": ["release_models"],
+  "dbt_profiles": ["release_models", "release_spark_models"],
   "default_tables": {
     "ods.lab_batch_ingestion": {
       "connection": "rehearsal_db",
@@ -17,6 +17,10 @@
     "ods.release_customer": {
       "connection": "rehearsal_db",
       "table": "release_customer"
+    },
+    "ads.spark_release_catalog_probe": {
+      "connection": "rehearsal_spark",
+      "table": "spark_release_catalog_probe"
     }
   },
   "execution_identity": false,
@@ -138,6 +142,7 @@
   "write_tables": [
     "ods.lab_batch_ingestion",
     "ods.lab_git_review_customer",
-    "ods.release_customer"
+    "ods.release_customer",
+    "ads.spark_release_catalog_probe"
   ]
 }
