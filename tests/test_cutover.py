@@ -140,6 +140,29 @@ class CutoverTests(TestCase):
         self.assertTrue(all(body["resource_plan_id"] == binding["id"] for body in holds))
         self.assertEqual(result["resource_config_revision"], binding["revision"])
 
+    def test_api_deploy_stages_workflows_and_uses_the_configured_hold_handler(self):
+        self.plan.update(deployment_mode="api", managed_workflows=True,
+                         resource_binding={"id": "plan", "revision": "config"})
+        self.studio.call.side_effect = lambda path, data, **_: {
+            **data, "state": "open" if path.endswith("/resume") else "held", "pending_dispatches": 0,
+        }
+        result = publish(self.target, self.studio, (), self.journal, apply=True, timeout=0,
+                         release_request_id="request", deployment_mode="api")
+        self.assertEqual((result["deployment_mode"], result["state"]), ("api", "open"))
+        calls = self.studio.call.call_args_list
+        self.assertEqual([call.args[0].rsplit("/", 1)[-1] for call in calls[:3]],
+                         ["stage-workflows", "register-workflows", "hold"])
+        self.assertTrue(all(call.kwargs["mode"] == "api" for call in calls[:-1]))
+        self.assertNotIn("mode", calls[-1].kwargs)
+        self.target.upgrade.assert_called_once()
+
+    def test_manual_runner_cannot_deploy_an_api_request(self):
+        self.plan["deployment_mode"] = "api"
+        with self.assertRaisesRegex(ValueError, "different deployment handler"):
+            publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
+        self.studio.call.assert_not_called()
+        self.target.upgrade.assert_not_called()
+
     def test_scheduled_run_due_during_cutover_aborts_before_mutation(self):
         self.target.airflow_state.return_value["scheduled_soon"] = ["daily"]
         with self.assertRaisesRegex(ValueError, "schedule is due"):

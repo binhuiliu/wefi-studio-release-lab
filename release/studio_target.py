@@ -32,9 +32,10 @@ class Studio:
             raise ValueError("Studio token file is empty")
         self.query = "?" + urlencode({"project_id": project})
 
-    def call(self, path, data=None, *, release_flow=False):
+    def call(self, path, data=None, *, release_flow=False, mode=None):
         section = "release-flow" if release_flow else "native-release"
-        req = Request(self.base + "/orchestration/" + section + "/" + path + self.query,
+        query = self.query + ("&" + urlencode({"mode": mode}) if mode is not None else "")
+        req = Request(self.base + "/orchestration/" + section + "/" + path + query,
                       data=json.dumps(data).encode() if data is not None else None,
                       headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"})
         try:
@@ -125,7 +126,8 @@ def prepare(client, stage, tag, manifest_path, configuration, policies, current_
         if resource_plan["stage"] != stage:
             # The destination binding was verified by ID. The local adapter uses its configured environment name.
             resource_plan = {**resource_plan, "stage": stage}
-        channel = next(row["channel"] for row in request["flow"]["transitions"] if row["target"] == stage_key)
+        policy = next(row for row in request["flow"]["transitions"] if row["target"] == stage_key)
+        channel = policy["channel"]
         package = None
         if channel in {"offline", "object_storage"}:
             package = read_target_package(*client.target_package(request_id, targets[stage]), request["release"])
@@ -135,8 +137,11 @@ def prepare(client, stage, tag, manifest_path, configuration, policies, current_
                 request["release"], git_snapshot=True,
             )
         verified["dags"] = result["dags"] if legacy else verified_dag_paths(package[0], proof["dag_source_sha256"])
-        return build_bundle(stage, tag, manifest_path, configuration, verified, policies, current_values,
+        plan = build_bundle(stage, tag, manifest_path, configuration, verified, policies, current_values,
                             resource_plan=resource_plan, studio_release=provenance, package=package, namespace=namespace)
+        plan["deployment_mode"] = policy.get("deploy", "manual")
+        plan["managed_workflows"] = bool(resource_plan["resources"].get("studio_workflows"))
+        return plan
     if manifest_path is None:
         raise ValueError("A Git release requires its expected manifest")
     snapshot = preflight(tag, manifest_path, configuration,

@@ -69,6 +69,12 @@ the mounted catalog and source bytes in both Scheduler and Worker. Studio
 resumes after those checks and the read-only mock connectivity checks pass.
 Activate and manually trigger the first PROD rehearsal separately.
 
+When a managed target uses the API deployment policy, pass its
+`--release-request-id` and `--deployment-mode api`. The runner uses the
+target's approved Git snapshot, stages and registers any Studio workflows,
+then requests the cutover using the same plan and operation. Studio checks
+the configured deployment window before granting the initial cutover hold.
+
 For a managed offline or object-storage request, import the signed package
 and approve preflight in Studio. Use the managed request ID and Tag with
 the cutover command. It reads deployment files from the target's verified
