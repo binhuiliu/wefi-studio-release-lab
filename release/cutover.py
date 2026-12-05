@@ -509,7 +509,7 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         previous = None
         if apply and journal.exists():
             previous = json.loads(journal.read_text().splitlines()[-1])
-            recoverable = previous.get("state") in {"acquiring", "held", "migrating", "migration-verified"}
+            recoverable = previous.get("state") in {"acquiring", "held", "migrating", "migration-verified", "upgrading"}
             if previous.get("state") == "verified":
                 recoverable = previous.get("release_request_id") == release_request_id and bool(
                     previous.get("workflow_activation_sha256")
@@ -533,7 +533,8 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         }:
             raise ValueError("Studio returned a different environment binding")
         updated_values = {**values, **plan["values_overrides"]}
-        if previous and previous["state"] == "verified":
+        recovering_installed = bool(previous and previous["state"] == "upgrading")
+        if previous and previous["state"] in {"upgrading", "verified"}:
             # A lost resume response must reuse the generation already installed.
             updated_values["generation"] = previous.get("execution_generation", values["generation"])
         proposed.write_bytes(canonical(updated_values))
@@ -545,8 +546,12 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         candidate = target.render(proposed)
         if previous and previous["state"] == "verified":
             return resume_verified(target, studio, plan, active_manifest, candidate, previous, journal)
-        expected_changes(active_manifest, candidate, values, plan)
-        target.apply_maps(plan, dry_run=True)
+        if recovering_installed:
+            if objects(active_manifest) != objects(candidate):
+                raise ValueError("The target has not installed the planned release; reconcile Helm before retrying")
+        else:
+            expected_changes(active_manifest, candidate, values, plan)
+            target.apply_maps(plan, dry_run=True)
         target.verify_bindings()
         if not apply:
             return {"state": "validated", "release": plan["release"]}
@@ -560,9 +565,13 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         if resource_binding:
             receipt["resource_plan_id"] = resource_binding["id"]
             receipt["resource_config_revision"] = resource_binding["revision"]
+        if recovering_installed:
+            receipt["execution_generation"] = updated_values["generation"]
+            receipt["migrations"] = previous.get("migrations", [])
         migrations = resource_binding.get("migrations", []) if resource_binding else []
         if previous:
-            if ((not migrations and previous["state"] != "acquiring" and deployment_mode != "automatic")
+            if ((not migrations and not recovering_installed and previous["state"] != "acquiring"
+                    and deployment_mode != "automatic")
                     or previous["release"] != receipt["release"]
                     or previous.get("resource_plan_id") != receipt.get("resource_plan_id")):
                 raise ValueError("The migration journal belongs to a different approved release")
@@ -620,7 +629,13 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
             if (target.manifest() != active_manifest or target.values() != values
                     or busy(target.airflow_state()) or drain_pending(gate("hold"))):
                 raise ValueError("Target changed during cutover preflight")
-            if migrations:
+            if migrations and recovering_installed:
+                recorded = previous.get("migrations", [])
+                if ([{field: item[field] for field in ("id", "definition_sha256")} for item in recorded] != migrations
+                        or not held.get("migrations_verified")):
+                    raise ValueError("The installed release no longer matches its verified migrations")
+                receipt["migrations"] = recorded
+            elif migrations:
                 path = f"requests/{release_request_id}/targets/{target.environment_id}/migrate"
                 checkpoint("migrating")
                 response = studio.call(path, {"operation": operation}, release_flow=True)
@@ -633,7 +648,8 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
                 checkpoint("migration-verified")
                 if not gate("hold").get("migrations_verified"):
                     raise ValueError("Studio has not verified the target migrations")
-            target.apply_maps(plan, dry_run=False)
+            if not recovering_installed:
+                target.apply_maps(plan, dry_run=False)
             if busy(target.airflow_state()) or drain_pending(gate("hold")):
                 raise ValueError("New work appeared before Helm activation")
         except Exception:
@@ -646,8 +662,10 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
             raise
 
         # Unknown or failed cutover leaves the gate held for specific recovery.
-        checkpoint("upgrading")
-        target.upgrade(proposed)
+        if not recovering_installed:
+            receipt["execution_generation"] = updated_values["generation"]
+            checkpoint("upgrading")
+            target.upgrade(proposed)
         live_manifest = target.manifest()
         if objects(live_manifest) != objects(candidate):
             raise ValueError("Live Helm release differs from its verified render")
