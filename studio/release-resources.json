@@ -31,6 +31,33 @@
     "fineract_api"
   ],
   "sql_migrations": {
+    "lab_add_combined_review_marker": {
+      "after": [
+        {
+          "name": "customer_id",
+          "nullable": false,
+          "type": "BIGINT"
+        },
+        {
+          "name": "review_marker",
+          "nullable": true,
+          "type": "BIGINT"
+        }
+      ],
+      "before": [
+        {
+          "name": "customer_id",
+          "nullable": false,
+          "type": "BIGINT"
+        }
+      ],
+      "depends_on": [
+        "lab_git_review_customer"
+      ],
+      "file": "studio/migrations/lab_add_combined_review_marker.sql",
+      "risk": "standard",
+      "target": "ods.lab_git_review_customer"
+    },
     "create_lab_batch_ingestion": {
       "after": [
         {

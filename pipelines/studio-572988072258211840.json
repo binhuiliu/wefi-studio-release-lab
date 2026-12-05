@@ -20,7 +20,7 @@
         }
       },
       "latest_only": false,
-      "name": "Check lab rows",
+      "name": "Check lab customer row count",
       "node_key": "lab_workflow_check",
       "operator": "SQLOperator",
       "skip_downstream": false,
