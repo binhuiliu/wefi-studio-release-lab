@@ -227,6 +227,30 @@ class CutoverTests(TestCase):
         self.assertEqual(self.states()[-1], "upgrading")
         self.assertTrue(all(call.args[0].endswith("/hold") for call in self.studio.call.call_args_list))
 
+    def test_recover_installed_release_before_workflow_activation_without_redeploying(self):
+        self.target.align_studio_dags.side_effect = [ValueError("Scheduler unavailable"), None]
+        self.plan["resource_binding"] = {"id": "plan", "revision": "config"}
+        self.studio.call.side_effect = lambda path, data, **_: {
+            **data, "state": "open" if path.endswith("resume") else "held", "pending_dispatches": 0,
+            "workflow_activation_sha256": "a" * 64, "workflow_jobs": {"22": "new"}, "retiring_workflow_jobs": {},
+        }
+        with self.assertRaisesRegex(ValueError, "Scheduler unavailable"):
+            publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
+        self.assertEqual(self.states()[-1], "upgrading")
+        operation = json.loads(self.journal.read_text().splitlines()[-1])["operation"]
+        self.target.values.return_value = {"generation": 4}
+        self.target.manifest.side_effect = ["candidate", "candidate", "candidate"]
+        self.target.render.side_effect = ["candidate", "unrelated"]
+        with self.assertRaisesRegex(ValueError, "has not installed the planned release"):
+            publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
+        self.target.manifest.side_effect = ["candidate", "candidate", "candidate"]
+        self.target.render.side_effect = ["candidate", "candidate"]
+        result = publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
+        self.assertEqual(result["operation"], operation)
+        self.assertEqual(result["state"], "open")
+        self.target.upgrade.assert_called_once()
+        self.assertEqual(self.target.apply_maps.call_count, 2)
+
     def test_resume_pins_the_airflow_job_switch_after_target_readback(self):
         self.plan["resource_binding"] = {"id": "plan", "revision": "config"}
         proof = "a" * 64
