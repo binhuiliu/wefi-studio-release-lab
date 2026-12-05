@@ -99,11 +99,16 @@ local package. The Git checkout and `--manifest` are required for Git-based
 requests and are optional for package-based requests.
 
 If Helm or post-upgrade verification fails, retain the local journal and
-keep new dispatches paused. Reconcile the exact Helm revision and the
-Scheduler and Worker mounts before resuming through the Studio cutover API
-with the operation UUID from the journal and the original operator account.
-For an intentional rollback, use the older approved Tag and manifest with
-the current environment configuration.
+keep new dispatches paused. For automatic deployments, authorize recovery
+on the Studio release request. The runner resumes the queued operation
+with its recorded generation and migration receipts. If Helm installed the
+candidate, the runner verifies its mounts and continues activation. If Helm
+settled on the original manifest and values after an atomic rollback, the
+runner retries the pinned candidate upgrade. A pending Helm revision or
+different manifest, configuration or candidate requires reconciliation.
+For other managed deployments, use the original operation journal and
+operator account. For an intentional rollback, select the older approved
+Tag and manifest with the current environment configuration.
 
 ### 跨控制面自动发布的内部 HTTPS
 
