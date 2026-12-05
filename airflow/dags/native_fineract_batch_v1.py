@@ -95,7 +95,7 @@ def read_release_input():
 
     result = read_postgres_release_rows("ods.release_input", ["synthetic_marker"], limit=2)
     rows = result["rows"]
-    if len(rows) != 1 or rows[0]["synthetic_marker"] not in {"fixture-dev", "fixture-uat", "fixture-prod"}:
+    if len(rows) != 1 or rows[0]["synthetic_marker"] not in {"fixture-dev", "fixture-sit", "fixture-uat", "fixture-prod"}:
         raise AirflowFailException("The synthetic release source returned unexpected input")
     return {"marker": rows[0]["synthetic_marker"], "configuration_revision": result["configuration"]["revision"]}
 
