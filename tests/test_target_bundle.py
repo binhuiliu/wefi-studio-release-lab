@@ -227,6 +227,44 @@ class TargetBundleTests(TestCase):
             build_bundle("uat", "release-unreviewed", *self.fixture("uat", "release-unreviewed")[:3],
                          self.policies, self.values)
 
+    def test_managed_intermediate_route_uses_the_explicit_environment_binding(self):
+        Path("studio").mkdir()
+        Path("studio/release-resources.json").write_text('{"services":["fineract_api"]}')
+        self.checkpoint("release-intermediate")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        expected, config, verified, _ = self.fixture("sit", "release-intermediate")
+        request_id, operation, plan_id = (str(uuid4()) for _ in range(3))
+        plan = {
+            "id": plan_id, "stage": "integration_test", "env_id": "83",
+            "config_revision": str(uuid4()), "config_sha256": "d" * 64,
+            **{key: verified[key] for key in ("tag", "commit", "manifest_sha256")},
+            "resources": {"services": {"fineract_api": {
+                "url": "http://release-lab-fineract.studio-release-lab-sit.svc.cluster.local:8080",
+            }}},
+        }
+        release = {key: verified[key] for key in ("tag", "commit", "manifest_sha256", "dependency_sha256")}
+        client = Mock()
+        receipt = {"request": {
+            "id": request_id, "release": release, "stages": {"integration_test": {
+                "resource_plan_id": plan_id, "approved_by": "fixture-admin",
+                "dag_source_sha256": verified["dag_source_sha256"],
+            }},
+            "flow": {"transitions": [{"target": "integration_test", "channel": "git"}]},
+        }, "resource_plan": plan, "dags": verified["dags"]}
+        client.call.side_effect = [{"resource_plan": plan}, receipt]
+        bundle = prepare(client, "sit", "release-intermediate", expected, config, self.policies, self.values,
+                         workflow=(request_id, operation), environment_id="83")
+        self.assertEqual(bundle["release"]["studio_release"]["operation"], operation)
+        self.assertTrue(all(item["metadata"]["labels"]["studio.datastrato.com/environment-id"] == "83"
+                            for item in bundle["configmaps"]["items"]))
+        client.call.assert_any_call(f"requests/{request_id}/targets/83/preflight", release_flow=True)
+        self.assertFalse(any(call.args == ("targets",) for call in client.call.call_args_list))
+
+        client.call.side_effect = [{"resource_plan": plan}, receipt]
+        with self.assertRaisesRegex(ValueError, "Approve the exact"):
+            prepare(client, "sit", "release-intermediate", expected, config, self.policies, self.values,
+                    workflow=(request_id, operation), environment_id="84")
+
     def test_managed_publication_embeds_the_approved_operation(self):
         Path("studio").mkdir()
         Path("studio/release-resources.json").write_text('{"services":["fineract_api"]}')

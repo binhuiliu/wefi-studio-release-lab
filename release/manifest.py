@@ -8,6 +8,8 @@ import re
 import subprocess
 
 
+ENVIRONMENT_NAME = re.compile(r"[a-z][a-z0-9-]{0,47}")
+
 def git(*args):
     return subprocess.check_output(["git", *args])
 
@@ -47,7 +49,7 @@ def snapshot_configuration(actual, config_path, *, expected_identity=None):
     config = json.loads(config_path.read_bytes())
     required = {"environment", "identity", "fineract_secret_ref", "dfbm_secret_ref"}
     environment = config.get("environment")
-    if set(config) != required or environment not in {"dev", "uat", "prod"}:
+    if set(config) != required or not isinstance(environment, str) or not ENVIRONMENT_NAME.fullmatch(environment):
         raise ValueError("Invalid environment bindings")
     if config["identity"] != (expected_identity or f"release-lab-{environment}") or not all(
         isinstance(config[key], str) and config[key] for key in required

@@ -334,10 +334,12 @@ class GkeTarget:
     def __init__(self, stage, kubeconfig, helm, chart, post_renderer=None, *, project_id=PROJECT, environment_id=None, namespace=None):
         self.stage = stage
         self.project_id = project_id
-        self.environment_id = environment_id or STAGES[stage]
+        self.environment_id = environment_id or STAGES.get(stage)
+        if not self.environment_id or not re.fullmatch(r"[1-9][0-9]{0,18}", self.environment_id):
+            raise ValueError("Supply an explicit Studio environment ID for this deployment target")
         self.namespace = execution_namespace(stage, namespace)
         self.custom_binding = (self.project_id, self.environment_id, self.namespace) != (
-            PROJECT, STAGES[stage], execution_namespace(stage),
+            PROJECT, STAGES.get(stage), execution_namespace(stage),
         )
         self.kube = ["kubectl", "--kubeconfig", str(kubeconfig), "--context", CONTEXT]
         self.helm = [str(helm), "--kubeconfig", str(kubeconfig), "--kube-context", CONTEXT, "-n", self.namespace]
@@ -504,6 +506,8 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         raise ValueError("Deployment requires a managed release request")
     if (deployment_mode == "automatic") != (queued_deployment is not None):
         raise ValueError("Automatic deployment must use a target-issued queue entry")
+    if target.stage not in STAGES and not release_request_id:
+        raise ValueError("An intermediate target requires a managed release request")
     target.guard()
     active_manifest = target.manifest()
     values = target.values()
@@ -532,7 +536,8 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         if previous and previous["operation"] != operation:
             raise ValueError("The automatic operation differs from the local deployment journal")
         workflow = {"workflow": (release_request_id, operation)} if release_request_id else {}
-        plan = prepare(studio, target.stage, *inputs, values, namespace=target.namespace, **workflow)
+        plan = prepare(studio, target.stage, *inputs, values, namespace=target.namespace,
+                       environment_id=target.environment_id, **workflow)
         if plan.get("deployment_mode", "manual") != deployment_mode:
             raise ValueError("The release request requires a different deployment handler")
         if queued_deployment and (plan.get("resource_binding") or {}).get("id") != queued_deployment["resource_plan_id"]:
@@ -735,7 +740,7 @@ def deploy_next(target, studio, inputs, state_directory, timeout):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=STAGES)
+    parser.add_argument("stage", help="Target environment name such as uat, sit, or prod")
     parser.add_argument("--kubeconfig", required=True, type=Path)
     parser.add_argument("--helm", default="helm")
     parser.add_argument("--inspect", action="store_true")
@@ -759,12 +764,15 @@ def main():
     parser.add_argument("--drain-timeout", type=int, default=600)
     args = parser.parse_args()
 
-    if args.project_id <= 0 or (args.environment_id is not None and not re.fullmatch("[1-9][0-9]{0,19}", args.environment_id)):
+    if args.project_id <= 0 or (args.environment_id is not None and not re.fullmatch("[1-9][0-9]{0,18}", args.environment_id)):
         parser.error("Use positive Studio project and environment IDs")
-    if args.project_id != PROJECT and not args.environment_id:
-        parser.error("An independent project requires an explicit environment ID")
-    target = GkeTarget(args.stage, args.kubeconfig, args.helm, args.chart, args.post_renderer,
-                       project_id=args.project_id, environment_id=args.environment_id, namespace=args.namespace)
+    if (args.project_id != PROJECT or args.stage not in STAGES) and not args.environment_id:
+        parser.error("An independent or intermediate target requires an explicit environment ID")
+    try:
+        target = GkeTarget(args.stage, args.kubeconfig, args.helm, args.chart, args.post_renderer,
+                           project_id=args.project_id, environment_id=args.environment_id, namespace=args.namespace)
+    except ValueError as error:
+        parser.error(str(error))
     automatic = args.deployment_mode == "automatic"
     if args.poll_interval is not None and (not automatic or args.poll_interval < 10 or args.inspect):
         parser.error("--poll-interval requires automatic deployment and an interval of at least 10 seconds")

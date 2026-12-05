@@ -15,6 +15,21 @@ from cutover import CLUSTER_UID, PROJECT, STAGES, GkeTarget, deploy_next, mounte
 
 
 class TargetBindingTests(TestCase):
+    def test_intermediate_runner_requires_an_explicit_environment_and_matching_labels(self):
+        with self.assertRaisesRegex(ValueError, "explicit Studio environment ID"):
+            GkeTarget("sit", "kubeconfig", "helm", "chart")
+        with self.assertRaisesRegex(ValueError, "Invalid deployment environment name"):
+            GkeTarget("sit.*", "kubeconfig", "helm", "chart", environment_id="83")
+        target = GkeTarget("sit", "kubeconfig", "helm", "chart", environment_id="83")
+        with patch.object(target, "run", side_effect=[CLUSTER_UID, json.dumps({"metadata": {"labels": {
+            "studio-release-lab": "sit",
+            "studio-release-lab-project": str(PROJECT),
+            "studio-release-lab-environment": "83",
+        }}})]):
+            target.guard()
+        with self.assertRaisesRegex(ValueError, "requires a managed release request"):
+            publish(target, Mock(), (), Path("unused-journal"), apply=False, timeout=0)
+
     def test_independent_runner_requires_the_matching_cluster_namespace_binding(self):
         target = GkeTarget("prod", "kubeconfig", "helm", "chart", project_id=107, environment_id="81",
                            namespace="studio-release-lab-independent-prod")

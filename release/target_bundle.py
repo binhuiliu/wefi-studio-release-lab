@@ -8,7 +8,7 @@ import re
 import subprocess
 from uuid import UUID
 
-from manifest import canonical, digest, git, preflight, snapshot_configuration
+from manifest import ENVIRONMENT_NAME, canonical, digest, git, preflight, snapshot_configuration
 
 DIGEST = re.compile(r"[a-f0-9]{64}")
 DAG_ID = re.compile(r"native\.[A-Za-z0-9_.-]{1,200}")
@@ -40,7 +40,7 @@ def read_snapshot(stage, tag, manifest_path, config_path, verified, promotion=No
         if manifest_path is not None and manifest_path.read_bytes() != canonical(by_tag):
             raise ValueError("The expected manifest differs from the received package")
         snapshot = snapshot_configuration(by_tag, config_path, expected_identity=identity)
-    if stage not in {"uat", "prod"} or snapshot["environment"] != stage:
+    if snapshot["environment"] != stage or (stage not in {"uat", "prod"} and studio_release is None):
         raise ValueError("Target configuration does not match the requested stage")
     if not receipt_id(verified.get("id")) or verified.get("stage") != stage:
         raise ValueError("A Studio preflight receipt for this stage is required")
@@ -78,6 +78,8 @@ def read_dag(source, path, expected_id):
 
 
 def execution_namespace(stage, namespace=None):
+    if stage == "dev" or not ENVIRONMENT_NAME.fullmatch(stage):
+        raise ValueError("Invalid deployment environment name")
     selected = namespace or f"studio-release-lab-{stage}"
     if not re.fullmatch(r"studio-release-lab-(?:[a-z0-9]+-)*" + stage, selected) or len(selected) > 63:
         raise ValueError("Expected an isolated GKE rehearsal namespace for this stage")

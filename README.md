@@ -12,7 +12,8 @@ For local verification, install `requirements.lock` under Python 3.11 and use a 
 Read-only Git credentials and target secrets are provisioned separately. Keep all real credentials and customer source files outside this repository.
 
 For GKE preflight, `python lab/render_kubernetes.py dev` renders only the
-internal mock services. Use `uat` or `prod` for the other lab targets. Each
+internal mock services. Use the local environment name, such as `sit`, `uat`,
+or `prod`, for the other lab targets. Each
 fixture expects its own namespace, pre-provisioned Secrets and task Pods in
 that namespace labeled `studio-release-lab-worker=<environment>`. Operation
 receipts are in memory, so start a fresh test after a mock restart and never
@@ -68,6 +69,15 @@ installs the immutable ConfigMaps, checks the live Helm manifest, and verifies
 the mounted catalog and source bytes in both Scheduler and Worker. Studio
 resumes after those checks and the read-only mock connectivity checks pass.
 Activate and manually trigger the first PROD rehearsal separately.
+
+For a managed intermediate environment, pass its local namespace name and
+explicit Studio environment ID. For example, `release/cutover.py sit` uses
+`studio-release-lab-sit` by default. Set `environment` to `sit` in the
+target configuration, pass `--environment-id`, and supply its approved
+`--release-request-id` for manual or API deployment. The namespace must
+carry matching project and environment labels. The flow's stage key can
+differ from the local namespace name. The runner fetches the approved
+preflight and the captured Git snapshot using the environment ID.
 
 When a managed target uses the API deployment policy, pass its
 `--release-request-id` and `--deployment-mode api`. The runner uses the

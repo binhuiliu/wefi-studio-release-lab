@@ -3,12 +3,15 @@
 import argparse
 import json
 from pathlib import Path
+import re
 
 PYTHON_IMAGE = "python@sha256:b1b81d67b8df73bf6067191790c233ef9e598b863fc1ccf447956138ca466d99"
 
 
 def resources(environment):
     namespace = f"studio-release-lab-{environment}"
+    if len(namespace) > 63 or not re.fullmatch(r"[a-z][a-z0-9-]*[a-z0-9]|[a-z]", environment):
+        raise ValueError("Invalid lab environment name")
     source = Path(__file__).with_name("mock_service.py").read_text()
     yield {
         "apiVersion": "v1",
@@ -93,6 +96,10 @@ def resources(environment):
 
 if __name__ == "__main__":
     arguments = argparse.ArgumentParser()
-    arguments.add_argument("environment", choices=("dev", "uat", "prod"))
+    arguments.add_argument("environment", help="Lab environment name such as dev, sit, uat, or prod")
     args = arguments.parse_args()
-    print(json.dumps({"apiVersion": "v1", "kind": "List", "items": list(resources(args.environment))}, indent=2))
+    try:
+        items = list(resources(args.environment))
+    except ValueError as error:
+        arguments.error(str(error))
+    print(json.dumps({"apiVersion": "v1", "kind": "List", "items": items}, indent=2))
