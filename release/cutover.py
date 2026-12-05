@@ -87,16 +87,23 @@ from pathlib import Path
 for filename in ("STUDIO_AIRFLOW_ENV_FILE", "STUDIO_AIRFLOW_SETTINGS_FILE"):
     values = json.loads(Path(os.environ[filename]).read_text())
     os.environ.update({key: value for key, value in values.items() if key.startswith("AIRFLOW__")})
-from airflow.models import DagModel
+from airflow.models import DagModel, DagRun
 from airflow.utils.session import create_session
 with create_session() as db:
     rows = db.query(DagModel).filter(DagModel.dag_id.in_(jobs)).order_by(DagModel.dag_id).with_for_update().all()
     if set(jobs) != {row.dag_id for row in rows}:
         raise RuntimeError("A retiring Studio DAG is missing")
-    if desired is not None:
-        for row in rows:
-            row.is_paused = desired[row.dag_id]
-    result = {row.dag_id: row.is_paused for row in rows}
+    # Scheduler locks these same DagModel rows before creating scheduled runs.
+    pending = require_idle and db.query(DagRun.id).filter(
+        DagRun.dag_id.in_(jobs), DagRun.state.in_(("queued", "running")),
+    ).first() is not None
+    if pending:
+        result = None
+    else:
+        if desired is not None:
+            for row in rows:
+                row.is_paused = desired[row.dag_id]
+        result = {row.dag_id: row.is_paused for row in rows}
 print(json.dumps(result))
 """
 
@@ -389,13 +396,15 @@ class GkeTarget:
     def airflow_state(self):
         return self.worker_python(AIRFLOW_STATE)
 
-    def studio_dag_pauses(self, jobs, desired=None):
+    def studio_dag_pauses(self, jobs, desired=None, *, require_idle=False):
         if not jobs or not all(isinstance(key, str) and re.fullmatch(r"[1-9][0-9]{0,19}", key) for key in jobs):
             raise ValueError("Invalid retiring Studio scheduler jobs")
         if desired is not None and (set(desired) != set(jobs) or not all(type(v) is bool for v in desired.values())):
             raise ValueError("Invalid Studio DAG pause snapshot")
-        code = f"jobs = {sorted(jobs)!r}\ndesired = {desired!r}\n" + STUDIO_DAG_PAUSES
+        code = f"jobs = {sorted(jobs)!r}\ndesired = {desired!r}\nrequire_idle = {require_idle!r}\n" + STUDIO_DAG_PAUSES
         actual = self.worker_python(code)
+        if require_idle and actual is None:
+            return None
         if set(actual) != set(jobs) or (desired is not None and actual != desired):
             raise ValueError("Airflow did not read back the requested Studio DAG pauses")
         return actual
@@ -606,6 +615,7 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         resumed_state = previous["state"] if previous and previous["state"] != "acquiring" else "held"
         if resumed_state == "held":
             checkpoint("held")
+        pause_attempted = bool(previous and "workflow_pauses" in previous)
         try:
             retiring = held.get("retiring_workflow_jobs") or {}
             if retiring:
@@ -614,14 +624,18 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
                     pauses = target.studio_dag_pauses(retiring)
                 receipt["workflow_pauses"] = pauses
                 checkpoint(resumed_state)
-                target.studio_dag_pauses(retiring, dict.fromkeys(retiring, True))
             deadline = time.monotonic() + timeout
             while True:
                 activity = target.airflow_state()
-                if activity["scheduled_soon"]:
+                if set(activity["scheduled_soon"]) - retiring.keys():
                     raise ValueError("An Airflow schedule is due within the cutover window")
-                if not busy(activity) and not drain_pending(held):
-                    break
+                if not (activity["active_runs"] or activity["active_tasks"] or drain_pending(held)):
+                    if not retiring:
+                        break
+                    # Pausing before this point prevents the scheduler from advancing old DagRuns.
+                    pause_attempted = True
+                    if target.studio_dag_pauses(retiring, dict.fromkeys(retiring, True), require_idle=True) is not None:
+                        break
                 if time.monotonic() >= deadline:
                     raise ValueError("Airflow or Studio still has in-flight work")
                 time.sleep(5)
@@ -656,7 +670,7 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
             if not migrations and deployment_mode != "automatic":
                 parameters = {"abort": True} if held.get("workflow_activation_sha256") else {}
                 gate("resume", **parameters)
-                if "workflow_pauses" in receipt:
+                if pause_attempted and "workflow_pauses" in receipt:
                     target.studio_dag_pauses(receipt["workflow_pauses"], receipt["workflow_pauses"])
                 checkpoint("aborted-before-upgrade")
             raise

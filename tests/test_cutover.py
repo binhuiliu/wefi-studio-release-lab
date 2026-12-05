@@ -257,7 +257,7 @@ class CutoverTests(TestCase):
 
         def respond(path, data, **_):
             if path.endswith("/resume"):
-                self.target.studio_dag_pauses.assert_called_with({"11": "old"}, {"11": True})
+                self.target.studio_dag_pauses.assert_called_with({"11": "old"}, {"11": True}, require_idle=True)
                 self.target.verify.assert_called_once_with(self.plan)
                 self.target.align_studio_dags.assert_called_once_with({"22": "new"}, {"11": "old"}, 0)
                 self.assertEqual(data["workflow_activation_sha256"], proof)
@@ -270,7 +270,36 @@ class CutoverTests(TestCase):
         result = publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
         self.assertEqual(result["workflow_jobs"], {"22": "new"})
 
-    def test_abort_restores_only_the_retiring_dag_to_its_original_pause(self):
+    def test_retiring_dag_runs_to_completion_before_freeze_and_rechecks_concurrent_run(self):
+        self.plan["resource_binding"] = {"id": "plan", "revision": "config"}
+        old = {"11": "old"}
+        idle = {"active_runs": 0, "active_tasks": 0, "scheduled_soon": ["11"]}
+        drained = {**idle, "scheduled_soon": []}
+        self.target.airflow_state.side_effect = [
+            {**idle, "active_runs": 1}, idle, idle, drained, drained,
+        ]
+        self.target.studio_dag_pauses.side_effect = [{"11": False}, None, {"11": True}]
+        self.studio.call.side_effect = lambda path, data, **_: {
+            **data, "state": "open" if path.endswith("resume") else "held", "pending_dispatches": 0,
+            "pending_workflow_runs": 0, "workflow_activation_sha256": "a" * 64,
+            "workflow_jobs": {"22": "new"}, "retiring_workflow_jobs": old,
+        }
+        original_state = self.target.airflow_state.side_effect
+
+        def observe_activity():
+            observation = next(original_state)
+            if observation["active_runs"]:
+                self.target.studio_dag_pauses.assert_called_once_with(old)
+            return observation
+
+        self.target.airflow_state.side_effect = observe_activity
+        with patch("cutover.time.sleep"):
+            result = publish(self.target, self.studio, (), self.journal, apply=True, timeout=20, release_request_id="request")
+        self.assertEqual(result["state"], "open")
+        self.assertEqual(self.target.studio_dag_pauses.call_count, 3)
+        self.target.studio_dag_pauses.assert_called_with(old, {"11": True}, require_idle=True)
+
+    def test_unrelated_due_schedule_aborts_before_pausing_any_dag(self):
         self.target.airflow_state.return_value["scheduled_soon"] = ["unrelated-dag"]
         self.studio.call.side_effect = lambda path, data, **_: {
             **data, "state": "open" if path.endswith("resume") else "held",
@@ -280,7 +309,7 @@ class CutoverTests(TestCase):
         with self.assertRaisesRegex(ValueError, "schedule is due"):
             publish(self.target, self.studio, (), self.journal, apply=True, timeout=0)
         calls = [item.args for item in self.target.studio_dag_pauses.call_args_list]
-        self.assertEqual(calls, [({"11": "old"},), ({"11": "old"}, {"11": True}), ({"11": False}, {"11": False})])
+        self.assertEqual(calls, [({"11": "old"},)])
         self.target.upgrade.assert_not_called()
 
     def test_target_policy_pauses_new_workflows_and_overrides_inherited_state(self):
