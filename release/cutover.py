@@ -754,6 +754,21 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         return receipt
 
 
+RECOVERABLE_CHECKPOINTS = {"held", "migrating", "migration-verified", "upgrading", "verified"}
+
+
+def submit_failure_report(studio, target, work, pending):
+    payload = json.loads(pending.read_text())
+    if payload.get("operation") != work["operation"]:
+        raise ValueError("The recovery report does not identify the original deployment")
+    path = f"requests/{work['request_id']}/targets/{target.environment_id}/deployment-failure"
+    result = studio.call(path, payload, release_flow=True)
+    if result.get("failure_id") != payload["failure_id"]:
+        raise ValueError("Studio did not acknowledge the original recovery report")
+    pending.unlink()
+    return {"state": "recovery_required", "operation": work["operation"], "failure_id": payload["failure_id"]}
+
+
 def deploy_next(target, studio, inputs, state_directory, timeout):
     target.guard()
     state_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -767,11 +782,32 @@ def deploy_next(target, studio, inputs, state_directory, timeout):
             return {"state": "waiting_for_approved_deployment"}
         if not all(receipt_id(work.get(field)) for field in ("request_id", "operation", "resource_plan_id")):
             raise ValueError("Studio did not return a valid automatic deployment identity")
-        return publish(
-            target, studio, (work["tag"], *inputs), state_directory / f"{work['operation']}.jsonl",
-            apply=True, timeout=timeout, release_request_id=work["request_id"], deployment_mode="automatic",
-            queued_deployment=work,
-        )
+        journal = state_directory / f"{work['operation']}.jsonl"
+        pending = state_directory / f"{work['operation']}.failure.json"
+        if work.get("recovery_reporting") and pending.exists():
+            return submit_failure_report(studio, target, work, pending)
+        try:
+            return publish(
+                target, studio, (work["tag"], *inputs), journal,
+                apply=True, timeout=timeout, release_request_id=work["request_id"], deployment_mode="automatic",
+                queued_deployment=work,
+            )
+        except (ValueError, OSError, KeyError):
+            if not work.get("recovery_reporting") or not journal.exists() or not journal.stat().st_size:
+                raise
+            checkpoint = json.loads(journal.read_text().splitlines()[-1])
+            if (checkpoint.get("state") not in RECOVERABLE_CHECKPOINTS
+                    or checkpoint.get("operation") != work["operation"]
+                    or checkpoint.get("release_request_id") != work["request_id"]):
+                raise
+            # Keep the report ID across transport failures, just as publication
+            # keeps the original operation and verification journal.
+            with TemporaryDirectory(dir=state_directory) as directory:
+                intent = Path(directory) / "failure.json"
+                append_checkpoint(intent, {"operation": work["operation"], "failure_id": str(uuid4()),
+                                           "checkpoint": checkpoint["state"]})
+                intent.replace(pending)
+            return submit_failure_report(studio, target, work, pending)
 
 
 def main():
