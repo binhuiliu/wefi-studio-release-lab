@@ -63,7 +63,7 @@ class NativePoolTests(TestCase):
             with self.assertRaisesRegex(ValueError, "missing or disabled on target: disabled, missing"):
                 target.verify_native_pools(plan)
             query.assert_called_once()
-            self.assertEqual(query.call_args.kwargs, {"scheduler": True})
+            self.assertFalse(query.call_args.kwargs)
             self.assertIn("required_pools = ['disabled', 'missing', 'ready']", query.call_args.args[0])
 
 
