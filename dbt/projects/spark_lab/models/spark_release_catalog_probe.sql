@@ -1,4 +1,4 @@
-{{ config(materialized='table', file_format='parquet') }}
+{{ config(materialized='table', file_format='iceberg') }}
 
 select
     current_catalog() as catalog_name,
