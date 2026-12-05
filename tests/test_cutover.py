@@ -80,6 +80,31 @@ class RuntimeOverlayTests(TestCase):
         self.assertEqual(containers[1]["env"], [{"name": "POD_NAME", "value": "chart"}, log_host])
         native = merged["StatefulSet", "studio-execution-native-worker"]["spec"]["template"]["spec"]["containers"]
         self.assertEqual([c["image"] for c in native], ["native:active"])
+
+    def test_preserves_only_laboratory_service_profile_mounts(self):
+        def render(active):
+            dp = {"name":"dp-server", "image":"dp-server:base", "env":[], "volumeMounts":[]}
+            volumes = []
+            if active:
+                dp["env"].append({"name":"STUDIO_DEV_TRIAL_SERVICE_PROFILES_FILE","value":"/profile/profiles.json"})
+                dp["volumeMounts"] = [{"name":name, "mountPath":f"/{name}", "readOnly":True}
+                                      for name in ("dev-trial-profile", "dev-trial-fineract-key", "unrelated")]
+                volumes = [{"name":"dev-trial-profile", "configMap":{"name":"profile"}},
+                           {"name":"dev-trial-fineract-key", "secret":{"secretName":"fixture"}},
+                           {"name":"unrelated", "emptyDir":{}}]
+            execution = {"containers":[dp, {"name":"scheduler","image":"scheduler:base"},
+                                       {"name":"worker","image":"worker:base"}], "volumes":volumes}
+            native = {"containers":[{"name":"worker","image":"native:base"}]}
+            return yaml.safe_dump_all([
+                {"kind":"StatefulSet","metadata":{"name":name},"spec":{"template":{"spec":spec}}}
+                for name,spec in (("studio-execution",execution),("studio-execution-native-worker",native))
+            ])
+
+        output = objects(retain_overlays(render(True), render(False)))
+        spec = output["StatefulSet", "studio-execution"]["spec"]["template"]["spec"]
+        expected = ["dev-trial-profile", "dev-trial-fineract-key"]
+        self.assertEqual([item["name"] for item in spec["volumes"]], expected)
+        self.assertEqual([item["name"] for item in spec["containers"][0]["volumeMounts"]], expected)
 from manifest import digest
 
 
