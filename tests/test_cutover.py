@@ -246,6 +246,46 @@ class CutoverTests(TestCase):
         self.assertTrue((state / f"{operation}.jsonl").is_file())
         self.target.upgrade.assert_called_once()
 
+    def test_runner_replays_the_failure_report_before_resuming_the_same_journal(self):
+        operation, plan_id, request_id = (str(uuid4()) for _ in range(3))
+        work = {"tag": "release-first", "request_id": request_id, "resource_plan_id": plan_id,
+                "operation": operation, "recovery_reporting": True}
+        reports = []
+        queued = True
+
+        def studio(path, data=None, **options):
+            nonlocal queued
+            if path.startswith("automatic-deployment/"):
+                return {"deployment": work if queued else None}
+            self.assertTrue(path.endswith("/deployment-failure"), path)
+            reports.append(data)
+            if len(reports) == 1:
+                raise ValueError("Response was lost")
+            queued = False
+            return {"failure_id": data["failure_id"]}
+
+        def fail(target, client, inputs, journal, **values):
+            journal.write_text(json.dumps({"state": "upgrading", "operation": operation,
+                                           "release_request_id": request_id}) + "\n")
+            raise ValueError("Helm interrupted")
+
+        self.studio.call.side_effect = studio
+        state = self.journal.parent
+        with patch("cutover.publish", side_effect=fail) as run:
+            with self.assertRaisesRegex(ValueError, "Response was lost"):
+                deploy_next(self.target, self.studio, (), state, 0)
+            outcome = deploy_next(self.target, self.studio, (), state, 0)
+            self.assertEqual(outcome["state"], "recovery_required")
+            self.assertEqual(reports[0], reports[1])
+            self.assertEqual(deploy_next(self.target, self.studio, (), state, 0)["state"],
+                             "waiting_for_approved_deployment")
+            run.assert_called_once()
+        queued = True
+        with patch("cutover.publish", return_value={"operation": operation}) as resumed:
+            deploy_next(self.target, self.studio, (), state, 0)
+        self.assertEqual(resumed.call_args.args[3], state / f"{operation}.jsonl")
+        self.assertEqual(resumed.call_args.kwargs["queued_deployment"], work)
+
     def test_scheduled_run_due_during_cutover_aborts_before_mutation(self):
         self.target.airflow_state.return_value["scheduled_soon"] = ["daily"]
         with self.assertRaisesRegex(ValueError, "schedule is due"):
