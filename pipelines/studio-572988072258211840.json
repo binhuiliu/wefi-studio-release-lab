@@ -15,12 +15,12 @@
     {
       "config": {
         "source": {
-          "data_source_name": "rehearsal_read_db",
-          "sql": "SELECT 1"
+          "data_source_name": "rehearsal_db",
+          "sql": "SELECT COUNT(*) FROM lab_git_review_customer"
         }
       },
       "latest_only": false,
-      "name": "Check lab rows",
+      "name": "Check lab customer row count",
       "node_key": "lab_workflow_check",
       "operator": "SQLOperator",
       "skip_downstream": false,
@@ -38,8 +38,8 @@
           },
           "load": {
             "config": {
-              "data_source_name": "rehearsal_read_db",
-              "table": "lab_review_fixture"
+              "data_source_name": "rehearsal_db",
+              "table": "ods.lab_git_review_customer"
             },
             "name": "PostgresqlLoadTask"
           }
