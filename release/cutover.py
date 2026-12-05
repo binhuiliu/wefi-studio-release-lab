@@ -55,7 +55,7 @@ from pathlib import Path
 for filename in ("STUDIO_AIRFLOW_ENV_FILE", "STUDIO_AIRFLOW_SETTINGS_FILE"):
     values = json.loads(Path(os.environ[filename]).read_text())
     os.environ.update({key: value for key, value in values.items() if key.startswith("AIRFLOW__")})
-from airflow.models import Pool
+from airflow.models.pool import Pool
 from airflow.utils.session import create_session
 with create_session() as db:
     rows = db.query(Pool.pool, Pool.slots).filter(Pool.pool.in_(required_pools)).all()
@@ -463,7 +463,7 @@ class GkeTarget:
         required_pools = sorted({policy["pool"] for policy in catalog.values()})
         if not required_pools:
             return
-        slots = self.worker_python(f"required_pools = {required_pools!r}\n" + AIRFLOW_POOLS, scheduler=True)
+        slots = self.worker_python(f"required_pools = {required_pools!r}\n" + AIRFLOW_POOLS)
         unavailable = [name for name in required_pools if slots.get(name, 0) == 0]
         if unavailable:
             raise ValueError("Native DAG pools missing or disabled on target: " + ", ".join(unavailable))
