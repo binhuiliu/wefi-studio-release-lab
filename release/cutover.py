@@ -179,12 +179,19 @@ def objects(manifest):
 
 
 RESOURCE_ENVIRONMENT = "LAB_FINERACT_URL"
+RESOURCE_CREDENTIAL = "LAB_FINERACT_TOKEN"
+RESOURCE_BINDING_ENV = {RESOURCE_ENVIRONMENT, RESOURCE_CREDENTIAL}
 
 
 def resource_env(binding):
-    return {"name": RESOURCE_ENVIRONMENT, "valueFrom": {
+    environment = [{"name": RESOURCE_ENVIRONMENT, "valueFrom": {
         "configMapKeyRef": {"name": binding["configmap"], "key": RESOURCE_ENVIRONMENT},
-    }}
+    }}]
+    if secret := binding.get("credential"):
+        environment.append({"name": RESOURCE_CREDENTIAL, "valueFrom": {
+            "secretKeyRef": {"name": secret["name"], "key": secret["key"]},
+        }})
+    return environment
 
 
 def native_worker(manifest):
@@ -240,10 +247,10 @@ def retain_overlays(active_manifest, rendered_manifest, resource_overlay=None):
     worker = native_worker(rendered)
     active_worker = native_worker(active)
     if resource_overlay is None:
-        retained = [env for env in active_worker.get("env", []) if env["name"] == RESOURCE_ENVIRONMENT]
+        retained = [env for env in active_worker.get("env", []) if env["name"] in RESOURCE_BINDING_ENV]
     else:
-        retained = [resource_env(resource_overlay["binding"])] if resource_overlay["binding"] else []
-    worker["env"] = [env for env in worker.get("env", []) if env["name"] != RESOURCE_ENVIRONMENT] + retained
+        retained = resource_env(resource_overlay["binding"]) if resource_overlay["binding"] else []
+    worker["env"] = [env for env in worker.get("env", []) if env["name"] not in RESOURCE_BINDING_ENV] + retained
     return yaml.safe_dump_all(rendered.values())
 
 
@@ -346,12 +353,12 @@ def expected_changes(previous, candidate, current_values, plan):
                 container["volumeMounts"] = old_mounts
     previous_worker = native_worker(old)
     candidate_worker = native_worker(new)
-    expected_resource_env = [resource_env(plan["resource_binding"])] if plan.get("resource_binding") else []
-    candidate_resource_env = [env for env in candidate_worker["env"] if env["name"] == RESOURCE_ENVIRONMENT]
+    expected_resource_env = resource_env(plan["resource_binding"]) if plan.get("resource_binding") else []
+    candidate_resource_env = [env for env in candidate_worker["env"] if env["name"] in RESOURCE_BINDING_ENV]
     if candidate_resource_env != expected_resource_env:
         raise ValueError("Target chart did not apply the approved resource binding")
-    candidate_worker["env"] = [env for env in candidate_worker["env"] if env["name"] != RESOURCE_ENVIRONMENT]
-    previous_worker["env"] = [env for env in previous_worker["env"] if env["name"] != RESOURCE_ENVIRONMENT]
+    candidate_worker["env"] = [env for env in candidate_worker["env"] if env["name"] not in RESOURCE_BINDING_ENV]
+    previous_worker["env"] = [env for env in previous_worker["env"] if env["name"] not in RESOURCE_BINDING_ENV]
     if old != new:
         raise ValueError(f"Chart changes fields outside this publication: {[key for key in old if old[key] != new[key]]}")
 
@@ -489,6 +496,24 @@ class GkeTarget:
         if self.worker_python(check) != {"fineract": True, "dfbm": True}:
             raise ValueError("Native Worker cannot read both environment-local mock services")
 
+    def verify_resource_secret(self, plan):
+        binding = plan.get("resource_binding") or {}
+        if not (credential := binding.get("credential")):
+            return
+        # kubectl prints metadata and a boolean only. The token is projected by Kubernetes.
+        key = json.dumps(credential["key"])
+        query = (
+            '{{.metadata.uid}}|{{.immutable}}|{{index .metadata.labels "studio-release-lab-project"}}|'
+            '{{index .metadata.labels "studio-release-lab-environment"}}|'
+            '{{index .metadata.labels "studio-release-lab-credential"}}|'
+            f'{{{{if index .data {key}}}}}true{{{{else}}}}false{{{{end}}}}'
+        )
+        observed = self.run(self.kube, "get", "secret", credential["name"], "-n", self.namespace,
+                            "-o", f"go-template={query}").strip()
+        expected = f"{credential['uid']}|true|{self.project_id}|{self.environment_id}|fineract|true"
+        if observed != expected:
+            raise ValueError("The approved Secret version is unavailable or is not owned by this target")
+
     def render(self, values_file):
         return self.run(self.helm, "template", self.namespace, self.chart, "--is-upgrade", "-f", str(values_file),
                         *self.renderer)
@@ -518,6 +543,7 @@ class GkeTarget:
         if not mounted_matches(self.worker_python(MOUNTED_DIGESTS), expected):
             raise ValueError("Worker files do not match the approved Tag")
         self.verify_bindings()
+        self.verify_resource_secret(plan)
         binding = plan.get("resource_binding")
         if binding:
             actual = self.worker_python("import json, os; print(json.dumps(os.environ.get('LAB_FINERACT_URL')))")
@@ -650,6 +676,7 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
             expected_changes(active_manifest, candidate, values, plan)
             target.apply_maps(plan, dry_run=True)
         target.verify_bindings()
+        target.verify_resource_secret(plan)
         target.verify_native_pools(plan)
         if not apply:
             return {"state": "validated", "release": plan["release"]}
@@ -781,6 +808,7 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
                     raise ValueError("Studio has not verified the target migrations")
             if not recovering_installed:
                 target.apply_maps(plan, dry_run=False)
+            target.verify_resource_secret(plan)
             if busy(target.airflow_state()) or drain_pending(gate("hold")):
                 raise ValueError("New work appeared before Helm activation")
         except Exception:
