@@ -25,7 +25,7 @@
   },
   "execution_identity": false,
   "format": 1,
-  "read_tables": ["ods.release_input", "ods.release_customer"],
+  "read_tables": ["ads.spark_release_catalog_probe", "ods.release_input", "ods.release_customer"],
   "secrets": [],
   "services": [
     "fineract_api"
