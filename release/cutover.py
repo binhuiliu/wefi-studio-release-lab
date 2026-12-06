@@ -227,17 +227,20 @@ def retain_overlays(active_manifest, rendered_manifest, resource_overlay=None):
     if worker_label in old_labels:
         template = rendered[worker_key]["spec"]["template"]
         template.setdefault("metadata", {}).setdefault("labels", {})[worker_label] = old_labels[worker_label]
-    profile_env = "STUDIO_DEV_TRIAL_SERVICE_PROFILES_FILE"
+    profile_mounts = {
+        "STUDIO_DEV_TRIAL_SERVICE_PROFILES_FILE": {"dev-trial-profile", "dev-trial-fineract-key"},
+        "STUDIO_RELEASE_SERVICE_PROFILES_FILE": {"release-service-profiles", "release-service-credentials"},
+    }
     configured_dp_env = {"STUDIO_NATIVE_WORKSPACE_LOG_HOST", "STUDIO_NATIVE_WORKSPACE_LOG_PORT",
-                         "RECURVE_HOME", "RECURVE__ENVIRONMENT_ID", profile_env}
+                         "RECURVE_HOME", "RECURVE__ENVIRONMENT_ID", *profile_mounts}
     active_dp = get_container(active, "studio-execution", "dp-server")
     approved = [env for env in active_dp.get("env", []) if env["name"] in configured_dp_env]
     if approved:
         dp = get_container(rendered, "studio-execution", "dp-server")
         names = {env["name"] for env in approved}
         dp["env"] = [env for env in dp.get("env", []) if env["name"] not in names] + approved
-        if profile_env in names:
-            profile_volumes = {"dev-trial-profile", "dev-trial-fineract-key"}
+        profile_volumes = {volume for name in names & profile_mounts.keys() for volume in profile_mounts[name]}
+        if profile_volumes:
             active_spec = active["StatefulSet", "studio-execution"]["spec"]["template"]["spec"]
             rendered_spec = rendered["StatefulSet", "studio-execution"]["spec"]["template"]["spec"]
             for before, after, field in ((active_dp, dp, "volumeMounts"), (active_spec, rendered_spec, "volumes")):

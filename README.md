@@ -9,6 +9,12 @@ Public rehearsal repository for our GKE DEV → UAT → PROD workflow. PROD is a
 
 For local verification, install `requirements.lock` under Python 3.11 and use a clean `AIRFLOW_HOME` for each case in `tests/run_airflow.py` (`success`, `failed`, `reconciled`, `retry`). For release verification, use `python release/manifest.py release-v0.1.0`; compare the result in each target with `--expected-manifest` and `--environment-config`.
 
+### Target service probes
+
+The target DP Server reads an operator-managed profile from `STUDIO_RELEASE_SERVICE_PROFILES_FILE`, keyed by Studio project ID, environment ID and service alias. The profile fixes the exact base URL, a read-only GET path and its expected status. A profile can reference a bearer token file mounted read-only. When the Studio resource declares a credential, the profile must match its provider, name, key and version. Store Secret references and tokens in the execution environment. Keep them out of the Git release.
+
+The lab Fineract mock accepts a read-only lookup of a reserved operation ID. Its authenticated response is 404 and the same lookup without credentials returns 401. Both are verified before an authenticated check passes. When the release has no credential binding, a target-managed probe identity can verify reachability. The cutover renderer preserves the dedicated `release-service-profiles` and `release-service-credentials` mounts across Git releases.
+
 Read-only Git credentials and target secrets are provisioned separately. Keep all real credentials and customer source files outside this repository.
 
 For GKE preflight, `python lab/render_kubernetes.py dev` renders only the

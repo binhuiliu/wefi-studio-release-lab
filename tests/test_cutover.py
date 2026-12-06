@@ -145,10 +145,14 @@ class RuntimeOverlayTests(TestCase):
             volumes = []
             if active:
                 dp["env"].append({"name":"STUDIO_DEV_TRIAL_SERVICE_PROFILES_FILE","value":"/profile/profiles.json"})
+                dp["env"].append({"name":"STUDIO_RELEASE_SERVICE_PROFILES_FILE","value":"/release/profiles.json"})
                 dp["volumeMounts"] = [{"name":name, "mountPath":f"/{name}", "readOnly":True}
-                                      for name in ("dev-trial-profile", "dev-trial-fineract-key", "unrelated")]
+                                      for name in ("dev-trial-profile", "dev-trial-fineract-key",
+                                                   "release-service-profiles", "release-service-credentials", "unrelated")]
                 volumes = [{"name":"dev-trial-profile", "configMap":{"name":"profile"}},
                            {"name":"dev-trial-fineract-key", "secret":{"secretName":"fixture"}},
+                           {"name":"release-service-profiles", "configMap":{"name":"profiles-v1"}},
+                           {"name":"release-service-credentials", "projected":{"sources":[]}},
                            {"name":"unrelated", "emptyDir":{}}]
             execution = {"containers":[dp, {"name":"scheduler","image":"scheduler:base"},
                                        {"name":"worker","image":"worker:base"}], "volumes":volumes}
@@ -160,7 +164,7 @@ class RuntimeOverlayTests(TestCase):
 
         output = objects(retain_overlays(render(True), render(False)))
         spec = output["StatefulSet", "studio-execution"]["spec"]["template"]["spec"]
-        expected = ["dev-trial-profile", "dev-trial-fineract-key"]
+        expected = ["dev-trial-profile", "dev-trial-fineract-key", "release-service-profiles", "release-service-credentials"]
         self.assertEqual([item["name"] for item in spec["volumes"]], expected)
         self.assertEqual([item["name"] for item in spec["containers"][0]["volumeMounts"]], expected)
 from manifest import digest
