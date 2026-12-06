@@ -150,3 +150,19 @@ CA 的公开证书，通过 `STUDIO_RELEASE_PEER_CA_BUNDLES` 配置
 ```sh
 python3 lab/render_release_peer.py studio-release-lab-target --image "$PINNED_STUDIO_WEB_IMAGE"
 ```
+
+### MySQL 到 Iceberg 的 02:00 演练基线
+
+这份基线用于验证同一演练项目从 02:00 调度升级到 03:00，并在加列后回退旧版本。
+先把 `lab/fixtures/mysql_customer_seed.sql` 导入空的演练 MySQL 库。
+各目标把 `mysql_customer_source` 映射到各自只读 MySQL 连接和演练库，把
+`rehearsal_spark` 映射到各自 Iceberg Schema，并把 dbt 目标绑定到同一 Spark 连接。
+发布审批前核对目标配置版本，并在「项目设置 → 环境资源」把两个演练工作流
+`studio-1018`、`studio-1019` 的激活覆盖设为 `paused`。
+
+基线以每日 02:00 UTC 为调度边界，模型等待同一数据区间的 `customer_sync` 完成。
+ODS 和 dbt 产物各有 `customer_id`、`business_date` 两列。首次发布建表，
+执行区间起点为 2026-12-05 的批次后应读回两条记录。
+在已验收的同一逻辑目标升级 [03:00 候选 PR #67](https://github.com/binhuiliu/wefi-studio-release-lab/pull/67)
+后，保留该建表记录并通过独立的发布 SQL 新增可空的 `risk_level` 列。
+若回退到基线，保留新增列。已知客户的原有风险值保持原值，基线新增记录的风险值为 NULL。

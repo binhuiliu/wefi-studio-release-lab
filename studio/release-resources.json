@@ -1,7 +1,22 @@
 {
   "connections": [],
-  "dbt_profiles": ["release_models", "release_spark_models"],
+  "dbt_profiles": [
+    "release_models",
+    "release_spark_models"
+  ],
   "default_tables": {
+    "mysql.customer": {
+      "connection": "mysql_customer_source",
+      "table": "customer"
+    },
+    "ods.lab_mysql_customer": {
+      "connection": "rehearsal_spark",
+      "table": "lab_mysql_customer"
+    },
+    "ads.lab_mysql_customer_risk": {
+      "connection": "rehearsal_spark",
+      "table": "lab_mysql_customer_risk"
+    },
     "ods.lab_batch_ingestion": {
       "connection": "rehearsal_db",
       "table": "lab_batch_ingestion"
@@ -29,12 +44,35 @@
   },
   "execution_identity": false,
   "format": 1,
-  "read_tables": ["ads.spark_release_catalog_probe", "ods.release_input", "ods.release_customer"],
+  "read_tables": [
+    "ads.spark_release_catalog_probe",
+    "ods.release_input",
+    "ods.release_customer",
+    "mysql.customer",
+    "ods.lab_mysql_customer"
+  ],
   "secrets": [],
   "services": [
     "fineract_api"
   ],
   "sql_migrations": {
+    "lab_mysql_customer_create": {
+      "target": "ods.lab_mysql_customer",
+      "file": "studio/migrations/lab_mysql_customer_create.sql",
+      "before": [],
+      "after": [
+        {
+          "name": "customer_id",
+          "type": "BIGINT",
+          "nullable": false
+        },
+        {
+          "name": "business_date",
+          "type": "DATE",
+          "nullable": false
+        }
+      ]
+    },
     "lab_create_iceberg_release_customer": {
       "after": [
         {
@@ -245,10 +283,19 @@
     }
   },
   "variables": {
-    "release_label": {"type": "string", "required": true},
-    "lab_customer_sample_limit": {"type": "integer", "default": 2, "runtime_override": true}
+    "release_label": {
+      "type": "string",
+      "required": true
+    },
+    "lab_customer_sample_limit": {
+      "type": "integer",
+      "default": 2,
+      "runtime_override": true
+    }
   },
   "write_tables": [
+    "ods.lab_mysql_customer",
+    "ads.lab_mysql_customer_risk",
     "ods.lab_batch_ingestion",
     "ods.lab_git_review_customer",
     "ods.release_customer",

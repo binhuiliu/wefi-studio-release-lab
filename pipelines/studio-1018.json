@@ -1,0 +1,72 @@
+{
+  "format": 1,
+  "asset_id": "studio-1018",
+  "kind": "advanced_pipeline",
+  "name": "Release Lab MySQL customer sync",
+  "graph": [
+    [
+      "create_ods",
+      "customer_sync"
+    ]
+  ],
+  "nodes": [
+    {
+      "node_key": "create_ods",
+      "name": "Create the synthetic ODS table",
+      "operator": "SQLOperator",
+      "config": {
+        "source": {
+          "execution_mode": "release",
+          "migration": "lab_mysql_customer_create"
+        }
+      }
+    },
+    {
+      "node_key": "customer_sync",
+      "name": "Sync synthetic MySQL customer records",
+      "operator": "TransferOperator",
+      "config": {
+        "source": {
+          "dump": {
+            "name": "IcebergDBAPIDumpTask",
+            "config": {
+              "data_source_name": "mysql_customer_source",
+              "sql": "SELECT customer_id, business_date FROM customer WHERE business_date = '{{ data_interval_start_dt }}' ORDER BY customer_id",
+              "max_rows": 10
+            }
+          },
+          "load": {
+            "name": "IcebergLoadTask",
+            "config": {
+              "data_source_name": "rehearsal_spark",
+              "table": "ods.lab_mysql_customer",
+              "columns": [
+                {
+                  "name": "customer_id",
+                  "type": "BIGINT"
+                },
+                {
+                  "name": "business_date",
+                  "type": "DATE"
+                }
+              ],
+              "mode": "MERGE",
+              "primary_keys": [
+                "customer_id",
+                "business_date"
+              ],
+              "partition_columns": [],
+              "allow_empty": false,
+              "batch_size": 2
+            }
+          }
+        }
+      }
+    }
+  ],
+  "schedule": {
+    "cron": "0 2 * * *",
+    "timezone": "UTC",
+    "name": "Customer sync daily"
+  }
+}
