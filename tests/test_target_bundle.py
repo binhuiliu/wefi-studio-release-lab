@@ -134,6 +134,19 @@ class TargetBundleTests(TestCase):
         resources["studio_workflows"].append({"models": ["spark_result"], "dbt_project": spark_project})
         binding = prepare_resource_binding("uat", source, {"env_id": "842"}, files, plan, managed=True)
         self.assertEqual([item["id"] for item in binding["migrations"]], ["create"])
+        spark_migration = {"id": "create_iceberg", "definition_sha256": "e" * 64, "action": "create_table",
+                           "dialect": "spark", "logical_target": "ods.customer_iceberg"}
+        resources["write_tables"]["ods.customer_iceberg"] = {
+            "connection": "spark_db", "catalog": "iceberg", "schema": "spark_uat", "table": "customer_iceberg",
+        }
+        resources["sql_migrations"].append(spark_migration)
+        binding = prepare_resource_binding("uat", source, {"env_id": "842"}, files, plan, managed=True)
+        self.assertEqual([item["id"] for item in binding["migrations"]], ["create", "create_iceberg"])
+        spark_migration["dialect"] = "mysql"
+        with self.assertRaisesRegex(ValueError, "approved managed PostgreSQL or Spark/Iceberg target"):
+            prepare_resource_binding("uat", source, {"env_id": "842"}, files, plan, managed=True)
+        resources["sql_migrations"].pop()
+        del resources["write_tables"]["ods.customer_iceberg"]
         spark_project["write_tables"] = {}
         with self.assertRaisesRegex(ValueError, "approved migration or managed dbt model output"):
             prepare_resource_binding("uat", source, {"env_id": "842"}, files, plan, managed=True)
