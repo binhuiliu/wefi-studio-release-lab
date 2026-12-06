@@ -18,6 +18,10 @@
       "connection": "rehearsal_db",
       "table": "release_customer"
     },
+    "ods.lab_iceberg_release_customer": {
+      "connection": "rehearsal_spark",
+      "table": "lab_iceberg_release_customer"
+    },
     "ads.spark_release_catalog_probe": {
       "connection": "rehearsal_spark",
       "table": "spark_release_catalog_probe"
@@ -31,6 +35,47 @@
     "fineract_api"
   ],
   "sql_migrations": {
+    "lab_create_iceberg_release_customer": {
+      "after": [
+        {
+          "name": "customer_id",
+          "type": "BIGINT",
+          "nullable": false
+        }
+      ],
+      "before": [],
+      "depends_on": [],
+      "file": "studio/migrations/lab_create_iceberg_release_customer.sql",
+      "risk": "standard",
+      "target": "ods.lab_iceberg_release_customer"
+    },
+    "lab_add_iceberg_risk_band": {
+      "after": [
+        {
+          "name": "customer_id",
+          "type": "BIGINT",
+          "nullable": false
+        },
+        {
+          "name": "risk_band",
+          "type": "STRING",
+          "nullable": true
+        }
+      ],
+      "before": [
+        {
+          "name": "customer_id",
+          "type": "BIGINT",
+          "nullable": false
+        }
+      ],
+      "depends_on": [
+        "lab_create_iceberg_release_customer"
+      ],
+      "file": "studio/migrations/lab_add_iceberg_risk_band.sql",
+      "risk": "standard",
+      "target": "ods.lab_iceberg_release_customer"
+    },
     "lab_add_combined_review_marker": {
       "after": [
         {
