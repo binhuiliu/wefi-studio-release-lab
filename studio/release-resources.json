@@ -1,9 +1,6 @@
 {
   "connections": [],
-  "dbt_profiles": [
-    "release_models",
-    "release_spark_models"
-  ],
+  "dbt_profiles": ["release_models", "release_spark_models"],
   "default_tables": {
     "ods.lab_batch_ingestion": {
       "connection": "rehearsal_db",
@@ -28,10 +25,7 @@
   },
   "execution_identity": false,
   "format": 1,
-  "read_tables": [
-    "ods.release_input",
-    "ods.release_customer"
-  ],
+  "read_tables": ["ods.release_input", "ods.release_customer"],
   "secrets": [],
   "services": [
     "fineract_api"
@@ -206,15 +200,8 @@
     }
   },
   "variables": {
-    "release_label": {
-      "type": "string",
-      "required": true
-    },
-    "lab_customer_sample_limit": {
-      "type": "integer",
-      "default": 2,
-      "runtime_override": true
-    }
+    "release_label": {"type": "string", "required": true},
+    "lab_customer_sample_limit": {"type": "integer", "default": 2, "runtime_override": true}
   },
   "write_tables": [
     "ods.lab_batch_ingestion",
