@@ -32,20 +32,20 @@ class Studio:
             raise ValueError("Studio token file is empty")
         self.query = "?" + urlencode({"project_id": project})
 
-    def call(self, path, data=None, *, release_flow=False, mode=None):
+    def call(self, path, data=None, *, release_flow=False, mode=None, timeout=60):
         section = "release-flow" if release_flow else "native-release"
-        return self._call(f"{section}/{path}", data, mode=mode)
+        return self._call(f"{section}/{path}", data, mode=mode, timeout=timeout)
 
     def environment_resources(self):
         return self._call("environment-resources")
 
-    def _call(self, path, data=None, *, mode=None):
+    def _call(self, path, data=None, *, mode=None, timeout=60):
         query = self.query + ("&" + urlencode({"mode": mode}) if mode is not None else "")
         req = Request(self.base + "/orchestration/" + path + query,
                       data=json.dumps(data).encode() if data is not None else None,
                       headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"})
         try:
-            with self.opener.open(req, timeout=60) as response:
+            with self.opener.open(req, timeout=timeout) as response:
                 doc = json.loads(response.read())
         except HTTPError as error:
             raise ValueError(f"Studio rejected {path} (HTTP {error.code})") from None

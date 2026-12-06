@@ -783,6 +783,10 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
                             break
                 if time.monotonic() >= deadline:
                     raise ValueError("Airflow or Studio still has in-flight work")
+                if release_request_id and held.get("automatic_workflow_stop") and held.get("pending_workflow_runs"):
+                    path = f"requests/{release_request_id}/targets/{target.environment_id}/stop-next-workflow"
+                    studio.call(path, {"operation": operation}, release_flow=True,
+                                timeout=min(250, max(1, deadline - time.monotonic())))
                 time.sleep(5)
                 held = gate("hold")
             if (target.manifest() != active_manifest or target.values() != values

@@ -617,9 +617,34 @@ class CutoverTests(TestCase):
         self.studio.call.side_effect = respond
         with self.assertRaisesRegex(ValueError, "in-flight work"):
             publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
+        self.assertFalse(any(call.args[0].endswith("/stop-next-workflow") for call in self.studio.call.call_args_list))
         self.target.align_studio_dags.assert_not_called()
         self.target.upgrade.assert_not_called()
         self.assertEqual(self.states()[-1], "aborted-before-upgrade")
+
+    def test_configured_automatic_stop_runs_before_upgrade_and_uses_the_same_hold(self):
+        self.plan["resource_binding"] = {"id": "plan", "revision": "config"}
+        stops = []
+
+        def respond(path, data, **kwargs):
+            action = path.rsplit("/", 1)[-1]
+            if action == "stop-next-workflow":
+                self.target.upgrade.assert_not_called()
+                self.assertTrue(kwargs["release_flow"])
+                self.assertGreater(kwargs["timeout"], 0)
+                stops.append(data["operation"])
+                return {"state": "confirmed", "job_id": "17", "run_id": "scheduled__old"}
+            if action == "resume":
+                return {**data, "state": "open"}
+            return {**data, "state": "held", "pending_dispatches": 0,
+                    "pending_workflow_runs": 0 if stops else 1, "automatic_workflow_stop": True}
+
+        self.studio.call.side_effect = respond
+        with patch("cutover.time.sleep"):
+            result = publish(self.target, self.studio, (), self.journal, apply=True, timeout=15,
+                             release_request_id="request")
+        self.assertEqual(stops, [result["operation"]])
+        self.target.upgrade.assert_called_once()
 
     def test_migration_waits_for_the_target_receipt_before_helm(self):
         self.target.environment_id = "12345"
