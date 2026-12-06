@@ -16,6 +16,7 @@ from uuid import uuid4
 import yaml
 
 from manifest import canonical, digest
+from native_cutover import NATIVE_DAG_CONTROL, READ_CATALOG, candidate_provenance, publication_paths
 from studio_target import Studio, prepare
 from target_bundle import execution_namespace, receipt_id
 
@@ -423,6 +424,21 @@ class GkeTarget:
     def airflow_state(self):
         return self.worker_python(AIRFLOW_STATE)
 
+    def native_catalog(self):
+        scheduler = self.worker_python(READ_CATALOG, scheduler=True)
+        if scheduler != self.worker_python(READ_CATALOG):
+            raise ValueError("Scheduler and Worker disagree on the installed native catalog")
+        return scheduler
+
+    def native_dag_control(self, action, boundary, *, states=None, provenance=None):
+        code = (f"action = {action!r}\nold_paths = {boundary['old_paths']!r}\n"
+                f"new_paths = {boundary['new_paths']!r}\nstates = {states!r}\n"
+                f"provenance = {provenance!r}\n") + NATIVE_DAG_CONTROL
+        result = self.worker_python(code)
+        if action == "restore" and result != states:
+            raise ValueError("Airflow did not read back the requested native DAG pause states")
+        return result
+
     def studio_dag_pauses(self, jobs, desired=None, *, require_idle=False):
         if not jobs or not all(isinstance(key, str) and re.fullmatch(r"[1-9][0-9]{0,19}", key) for key in jobs):
             raise ValueError("Invalid retiring Studio scheduler jobs")
@@ -518,15 +534,24 @@ def resume_verified(target, studio, plan, active_manifest, candidate, previous, 
             or objects(active_manifest) != objects(candidate)):
         raise ValueError("The verified target no longer matches the recorded release")
     target.verify(plan)
-    request_id = previous["release_request_id"]
+    request_id = previous.get("release_request_id")
     operation = previous["operation"]
-    path = f"requests/{request_id}/targets/{target.environment_id}/resume"
-    activation = {"operation": operation, "workflow_activation_sha256": previous["workflow_activation_sha256"]}
+    activation = {"operation": operation}
+    if workflow_activation := previous.get("workflow_activation_sha256"):
+        activation["workflow_activation_sha256"] = workflow_activation
     if states := previous.get("workflow_pause_states"):
         if target.studio_dag_pauses(states) != states:
             raise ValueError("The verified incoming pause states changed before activation could be reconciled")
         activation["workflow_pause_states"] = states
-    response = studio.call(path, activation, release_flow=True)
+    if (native := previous.get("native_boundary")) and not previous.get("native_restored"):
+        target.native_dag_control("restore", native, states=native["restore"])
+        previous = {**previous, "native_restored": True}
+        append_checkpoint(journal, previous)
+    if request_id:
+        path = f"requests/{request_id}/targets/{target.environment_id}/resume"
+        response = studio.call(path, activation, release_flow=True)
+    else:
+        response = studio.call(f"cutover/{target.stage}/resume", activation)
     if response["operation"] != operation or response["state"] != "open":
         raise ValueError("Unexpected Studio cutover operation state")
     result = {**previous, "state": "open"}
@@ -566,9 +591,12 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
             recoverable = previous.get("state") in {"acquiring", "held", "migrating", "migration-verified", "upgrading"}
             if previous.get("state") == "verified":
                 recoverable = previous.get("release_request_id") == release_request_id and bool(
-                    previous.get("workflow_activation_sha256")
+                    previous.get("workflow_activation_sha256") or previous.get("native_boundary")
                 )
-            if (not recoverable or not release_request_id or previous.get("release_request_id") != release_request_id
+            direct_resume = previous.get("state") == "verified" and bool(previous.get("native_boundary"))
+            if (not recoverable or previous.get("stage") != target.stage
+                    or (not release_request_id and not direct_resume)
+                    or previous.get("release_request_id") != release_request_id
                     or previous.get("deployment_mode", "manual") != deployment_mode):
                 raise ValueError("Reconcile the existing release journal before retrying")
         operation = queued_deployment["operation"] if queued_deployment else (
@@ -642,8 +670,11 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
                 receipt["helm_upgrade_baseline"] = upgrade_baseline
         migrations = resource_binding.get("migrations", []) if resource_binding else []
         if previous:
+            for name in ("native_boundary", "workflow_pauses"):
+                if name in previous:
+                    receipt[name] = previous[name]
             if ((not migrations and not recovering_upgrade and previous["state"] != "acquiring"
-                    and deployment_mode != "automatic")
+                    and deployment_mode != "automatic" and "native_boundary" not in previous)
                     or previous["release"] != receipt["release"]
                     or previous.get("resource_plan_id") != receipt.get("resource_plan_id")):
                 raise ValueError("The migration journal belongs to a different approved release")
@@ -679,7 +710,23 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         if resumed_state == "held":
             checkpoint("held")
         pause_attempted = bool(previous and "workflow_pauses" in previous)
+        native_pause_attempted = bool(previous and "native_boundary" in previous)
         try:
+            catalog_json = plan["configmaps"]["items"][0].get("data", {}).get("catalog.json")
+            incoming_catalog = json.loads(catalog_json) if catalog_json is not None else None
+            native = previous.get("native_boundary") if previous else None
+            if incoming_catalog is not None:
+                new_paths = publication_paths(incoming_catalog)
+                if native is None:
+                    old_paths = publication_paths(target.native_catalog())
+                    if old_paths or new_paths:
+                        native = {"old_paths": old_paths, "new_paths": new_paths}
+                        native["snapshot"] = target.native_dag_control("snapshot", native)
+                if native:
+                    if native["new_paths"] != new_paths:
+                        raise ValueError("The approved native publication no longer matches the pause journal")
+                    receipt["native_boundary"] = native
+                    checkpoint(resumed_state)
             retiring = held.get("retiring_workflow_jobs") or {}
             if retiring:
                 pauses = previous.get("workflow_pauses") if previous else None
@@ -690,15 +737,20 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
             deadline = time.monotonic() + timeout
             while True:
                 activity = target.airflow_state()
-                if set(activity["scheduled_soon"]) - retiring.keys():
+                controlled = retiring.keys() | (native["old_paths"].keys() if native else set())
+                if set(activity["scheduled_soon"]) - controlled:
                     raise ValueError("An Airflow schedule is due within the cutover window")
                 if not (activity["active_runs"] or activity["active_tasks"] or drain_pending(held)):
-                    if not retiring:
-                        break
                     # Pausing before this point prevents the scheduler from advancing old DagRuns.
-                    pause_attempted = True
-                    if target.studio_dag_pauses(retiring, dict.fromkeys(retiring, True), require_idle=True) is not None:
-                        break
+                    if native:
+                        native_pause_attempted = True
+                    if not native or target.native_dag_control("pause", native) is not None:
+                        if retiring:
+                            pause_attempted = True
+                        if not retiring or target.studio_dag_pauses(
+                            retiring, dict.fromkeys(retiring, True), require_idle=True
+                        ) is not None:
+                            break
                 if time.monotonic() >= deadline:
                     raise ValueError("Airflow or Studio still has in-flight work")
                 time.sleep(5)
@@ -734,9 +786,12 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         except Exception:
             if not migrations and not recovering_upgrade and deployment_mode != "automatic":
                 parameters = {"abort": True} if held.get("workflow_activation_sha256") else {}
-                gate("resume", **parameters)
                 if pause_attempted and "workflow_pauses" in receipt:
                     target.studio_dag_pauses(receipt["workflow_pauses"], receipt["workflow_pauses"])
+                if native_pause_attempted and receipt.get("native_boundary"):
+                    boundary = receipt["native_boundary"]
+                    target.native_dag_control("restore", boundary, states=boundary["snapshot"])
+                gate("resume", **parameters)
                 checkpoint("aborted-before-upgrade")
             raise
 
@@ -759,6 +814,15 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         if objects(live_manifest) != candidate_objects:
             raise ValueError("Live Helm release differs from its verified render")
         target.verify(plan)
+        if native:
+            provenance = candidate_provenance(incoming_catalog)
+            deadline = time.monotonic() + timeout
+            while not target.native_dag_control("verify", native, provenance=provenance):
+                if time.monotonic() >= deadline:
+                    raise ValueError("Airflow has not serialized the approved paused native DAGs")
+                time.sleep(5)
+            native["restore"] = {dag_id: native["snapshot"].get(dag_id, True)
+                                 for dag_id in native["new_paths"]}
         activation = held.get("workflow_activation_sha256")
         resume = {}
         if activation:
@@ -783,6 +847,10 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         receipt["execution_generation"] = updated_values["generation"]
         receipt["execution_manifest_sha256"] = digest(live_manifest.encode())
         checkpoint("verified")
+        if native:
+            target.native_dag_control("restore", native, states=native["restore"])
+            receipt["native_restored"] = True
+            checkpoint("verified")
         gate("resume", **resume)
         checkpoint("open")
         return receipt

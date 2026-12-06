@@ -194,6 +194,32 @@ class CutoverTests(TestCase):
         self.target.verify.assert_called_once_with(self.plan)
         self.assertEqual(self.studio.call.call_args.args, ("cutover/uat/resume", {"operation": result["operation"]}))
 
+    def test_native_schedule_is_held_and_prior_pauses_restored_after_verification(self):
+        old = {"native.daily": {"filename": "daily.py"},
+               "native.retired": {"filename": "retired.py"}}
+        incoming = {name: {"filename": filename, "sha256": "0" * 64, "release": {"tag": "release-first"}}
+                    for name, filename in (("native.daily", "daily.py"), ("native.new", "new.py"))}
+        self.plan["configmaps"]["items"][0]["data"] = {"catalog.json": json.dumps(incoming)}
+        self.target.native_catalog.return_value = old
+        idle = {"active_runs": 0, "active_tasks": 0, "scheduled_soon": []}
+        self.target.airflow_state.side_effect = [{**idle, "scheduled_soon": ["native.daily"]}, idle, idle]
+        snapshot = {"native.daily": False, "native.retired": True}
+        trace = Mock()
+        trace.attach_mock(self.target.native_dag_control, "control")
+        trace.attach_mock(self.target.upgrade, "upgrade")
+        trace.attach_mock(self.target.verify, "verify")
+        trace.attach_mock(self.studio.call, "studio")
+        self.target.native_dag_control.side_effect = [snapshot, True, True, True]
+        result = publish(self.target, self.studio, (), self.journal, apply=True, timeout=0)
+        self.assertEqual(result["native_boundary"]["snapshot"], snapshot)
+        self.assertEqual(result["native_boundary"]["restore"], {"native.daily": False, "native.new": True})
+        checkpoints = [json.loads(row) for row in self.journal.read_text().splitlines()]
+        self.assertEqual(checkpoints[-2]["native_boundary"]["restore"], result["native_boundary"]["restore"])
+        actions = [call.args[0] if call[0] == "control" else call[0] for call in trace.mock_calls]
+        self.assertEqual([action for action in actions if action != "studio"],
+                         ["snapshot", "pause", "upgrade", "verify", "verify", "restore"])
+        self.assertTrue(trace.mock_calls[-1].args[0].endswith("/resume"))
+
     def test_hold_pins_the_resource_plan_until_activation_is_verified(self):
         binding = {"id": "resource-plan-id", "revision": "resource-revision"}
         self.plan["resource_binding"] = binding
