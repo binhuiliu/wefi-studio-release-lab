@@ -150,3 +150,17 @@ CA 的公开证书，通过 `STUDIO_RELEASE_PEER_CA_BUNDLES` 配置
 ```sh
 python3 lab/render_release_peer.py studio-release-lab-target --image "$PINNED_STUDIO_WEB_IMAGE"
 ```
+
+### MySQL 到 Iceberg 的业务演练
+
+`lab/fixtures/mysql_customer_seed.sql` 用于空的演练 MySQL 数据库。导入后，在每个
+Studio 环境把 `mysql_customer_source` 绑定到该环境独立的只读 MySQL 连接，
+并在连接映射中指定演练数据库。目标 Iceberg 表使用环境的
+`rehearsal_spark` 连接和自己的 Catalog／Schema，下游模型由
+`release_spark_models` 指向该环境的 dbt 目标。各环境自行配置连接凭据。
+
+选择完整 Git 版本后，预检应确认 MySQL 源表可读，Iceberg 目标的读检查会在
+发布阶段 SQL 创建目标后进行。生效后先手动运行 **Release Lab MySQL customer
+sync**，成功后再运行 **Release Lab MySQL risk model**。样例固定抽取合成业务日
+`2026-12-05`，预期只保留客户 1 和 2，模型结果分别为 `HIGH` 和 `LOW`。
+第二次运行同一输入仍应只有两条记录。

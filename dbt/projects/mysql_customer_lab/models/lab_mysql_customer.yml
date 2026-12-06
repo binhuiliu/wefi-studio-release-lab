@@ -1,0 +1,10 @@
+version: 2
+sources:
+  - name: ods
+    tables:
+      - name: lab_mysql_customer
+models:
+  - name: lab_mysql_customer_risk
+    columns:
+      - name: customer_id
+        data_tests: [not_null, unique]
