@@ -160,6 +160,43 @@
       "file": "studio/migrations/lab_git_review_customer.sql",
       "risk": "standard",
       "target": "ods.lab_git_review_customer"
+    },
+    "lab_add_recovery_marker": {
+      "after": [
+        {
+          "name": "customer_id",
+          "nullable": false,
+          "type": "BIGINT"
+        },
+        {
+          "name": "review_marker",
+          "nullable": true,
+          "type": "BIGINT"
+        },
+        {
+          "name": "recovery_marker",
+          "nullable": true,
+          "type": "BIGINT"
+        }
+      ],
+      "before": [
+        {
+          "name": "customer_id",
+          "nullable": false,
+          "type": "BIGINT"
+        },
+        {
+          "name": "review_marker",
+          "nullable": true,
+          "type": "BIGINT"
+        }
+      ],
+      "depends_on": [
+        "lab_add_combined_review_marker"
+      ],
+      "file": "studio/migrations/lab_add_recovery_marker.sql",
+      "risk": "standard",
+      "target": "ods.lab_git_review_customer"
     }
   },
   "variables": {
