@@ -151,18 +151,29 @@ CA 的公开证书，通过 `STUDIO_RELEASE_PEER_CA_BUNDLES` 配置
 python3 lab/render_release_peer.py studio-release-lab-target --image "$PINNED_STUDIO_WEB_IMAGE"
 ```
 
-### MySQL 到 Iceberg 的 02:00 演练基线
+### MySQL 到 Iceberg 的业务演练
 
-这份基线用于验证同一演练项目从 02:00 调度升级到 03:00，并在加列后回退旧版本。
-先把 `lab/fixtures/mysql_customer_seed.sql` 导入空的演练 MySQL 库。
-各目标把 `mysql_customer_source` 映射到各自只读 MySQL 连接和演练库，把
-`rehearsal_spark` 映射到各自 Iceberg Schema，并把 dbt 目标绑定到同一 Spark 连接。
-发布审批前核对目标配置版本，并在「项目设置 → 环境资源」把两个演练工作流
-`studio-1018`、`studio-1019` 的激活覆盖设为 `paused`。
+`lab/fixtures/mysql_customer_seed.sql` 用于空的演练 MySQL 数据库。导入后，在每个
+Studio 环境把 `mysql_customer_source` 绑定到该环境独立的只读 MySQL 连接，
+并在连接映射中指定演练数据库。目标 Iceberg 表使用环境的
+`rehearsal_spark` 连接和自己的 Catalog／Schema，下游模型由
+`release_spark_models` 指向该环境的 dbt 目标。各环境自行配置连接凭据。
 
-基线以每日 02:00 UTC 为调度边界，模型等待同一数据区间的 `customer_sync` 完成。
-ODS 和 dbt 产物各有 `customer_id`、`business_date` 两列。首次发布建表，
-执行区间起点为 2026-12-05 的批次后应读回两条记录。
-在已验收的同一逻辑目标升级 [03:00 候选 PR #67](https://github.com/binhuiliu/wefi-studio-release-lab/pull/67)
-后，保留该建表记录并通过独立的发布 SQL 新增可空的 `risk_level` 列。
-若回退到基线，保留新增列。已知客户的原有风险值保持原值，基线新增记录的风险值为 NULL。
+选择完整 Git 版本后，预检应确认 MySQL 源表可读，Iceberg 目标的读检查会在
+发布阶段 SQL 创建目标后进行。客户同步和风险模型均配置为每日 03:00 UTC。
+风险模型等待同一调度区间的 `customer_sync` 成功，最长等待一小时。
+在 DEV、UAT 和隔离 PROD 的「项目设置 → 环境资源」为 `studio-1018` 和
+`studio-1019` 设置工作流激活覆盖为 `paused`，确认目标配置版本后再接收演练 Tag。
+定时验收只在批准的隔离环境中开启。选定 03:00 UTC 时段，读回上游同步与模型批次，
+随后恢复两项暂停设置。
+
+已部署 02:00 基线的 UAT 演练先等待 12 月 7 日 02:00 UTC 自然批次完成，
+确认 12 月 6 日的双列结果，之后停旧调度并切换。新版本以 12 月 8 日
+03:00 UTC 作为首个触发点，读取 12 月 7 日的两条合成源记录。已有演练库只增补该日
+源记录，保留 12 月 6 日的历史。新增列对旧记录为 NULL，03:00 新批次的风险等级
+必须完整。旧 Tag 回退不删除 risk_level，也不补写历史记录。
+
+每次同步以调度区间起点的 UTC 日期为业务日，按「客户 ID + 业务日」写入 Iceberg。
+从空表验证时，可显式运行 2026-12-05 和 2026-12-06 两个区间，再重跑 12 月 5 日。
+ODS 和风险模型应各保留四条记录。客户 1 在两个业务日分别为 `HIGH` 和 `MEDIUM`，
+12 月 4 日的边界样本不应进入目标表。

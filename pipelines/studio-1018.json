@@ -6,6 +6,10 @@
   "graph": [
     [
       "create_ods",
+      "add_risk_level"
+    ],
+    [
+      "add_risk_level",
       "customer_sync"
     ]
   ],
@@ -22,6 +26,17 @@
       }
     },
     {
+      "node_key": "add_risk_level",
+      "name": "Add the risk level column",
+      "operator": "SQLOperator",
+      "config": {
+        "source": {
+          "execution_mode": "release",
+          "migration": "lab_mysql_customer_add_risk"
+        }
+      }
+    },
+    {
       "node_key": "customer_sync",
       "name": "Sync synthetic MySQL customer records",
       "operator": "TransferOperator",
@@ -31,7 +46,7 @@
             "name": "IcebergDBAPIDumpTask",
             "config": {
               "data_source_name": "mysql_customer_source",
-              "sql": "SELECT customer_id, business_date FROM customer WHERE business_date = '{{ data_interval_start_dt }}' ORDER BY customer_id",
+              "sql": "SELECT customer_id, business_date, risk_level FROM customer WHERE business_date = '{{ data_interval_start_dt }}' ORDER BY customer_id",
               "max_rows": 10
             }
           },
@@ -48,6 +63,10 @@
                 {
                   "name": "business_date",
                   "type": "DATE"
+                },
+                {
+                  "name": "risk_level",
+                  "type": "STRING"
                 }
               ],
               "mode": "MERGE",
@@ -65,8 +84,9 @@
     }
   ],
   "schedule": {
-    "cron": "0 2 * * *",
+    "cron": "0 3 * * *",
     "timezone": "UTC",
+    "start_at": "2026-12-08T03:00:00",
     "name": "Customer sync daily"
   }
 }
