@@ -653,11 +653,12 @@ class CutoverTests(TestCase):
         migration = {"id": "create_customer", "definition_sha256": "a" * 64}
         self.plan["resource_binding"] = {"id": "plan", "revision": "config", "migrations": [migration]}
         calls = []
-        def respond(path, data, **_):
+        def respond(path, data, **kwargs):
             self.assertTrue(path.startswith("requests/request/targets/12345/"), path)
             action = path.rsplit("/", 1)[-1]
             calls.append(action)
             if action == "migrate":
+                self.assertEqual(kwargs["timeout"], 600)
                 self.target.upgrade.assert_not_called()
                 return {**data, "migrations": [{**migration, "state": "applied"}]}
             return {**data, "state": "open" if action == "resume" else "held",
