@@ -1,0 +1,5 @@
+version: 2
+sources:
+  - name: mysql_dbt_fixture
+    tables:
+      - name: input
