@@ -56,6 +56,11 @@
           "name": "customer_id",
           "type": "BIGINT",
           "nullable": false
+        },
+        {
+          "name": "business_date",
+          "type": "DATE",
+          "nullable": false
         }
       ]
     },
@@ -70,12 +75,22 @@
           "name": "customer_id",
           "type": "BIGINT",
           "nullable": false
+        },
+        {
+          "name": "business_date",
+          "type": "DATE",
+          "nullable": false
         }
       ],
       "after": [
         {
           "name": "customer_id",
           "type": "BIGINT",
+          "nullable": false
+        },
+        {
+          "name": "business_date",
+          "type": "DATE",
           "nullable": false
         },
         {

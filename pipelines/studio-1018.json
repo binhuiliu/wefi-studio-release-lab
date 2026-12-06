@@ -46,7 +46,7 @@
             "name": "IcebergDBAPIDumpTask",
             "config": {
               "data_source_name": "mysql_customer_source",
-              "sql": "SELECT customer_id, risk_level FROM customer WHERE business_date = '2026-12-05' ORDER BY customer_id",
+              "sql": "SELECT customer_id, business_date, risk_level FROM customer WHERE business_date = '{{ data_interval_start_dt }}' ORDER BY customer_id",
               "max_rows": 10
             }
           },
@@ -61,13 +61,18 @@
                   "type": "BIGINT"
                 },
                 {
+                  "name": "business_date",
+                  "type": "DATE"
+                },
+                {
                   "name": "risk_level",
                   "type": "STRING"
                 }
               ],
               "mode": "MERGE",
               "primary_keys": [
-                "customer_id"
+                "customer_id",
+                "business_date"
               ],
               "partition_columns": [],
               "allow_empty": false,
