@@ -77,5 +77,10 @@
         }
       }
     }
-  ]
+  ],
+  "schedule": {
+    "cron": "0 3 * * *",
+    "timezone": "UTC",
+    "name": "Customer sync daily"
+  }
 }

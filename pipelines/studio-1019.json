@@ -7,5 +7,22 @@
   "dbt_project": "mysql_customer_lab",
   "models": [
     "lab_mysql_customer_risk"
-  ]
+  ],
+  "schedule": {
+    "cron": "0 3 * * *",
+    "timezone": "UTC",
+    "name": "Customer risk daily",
+    "dependencies": [
+      {
+        "target_source": "studio",
+        "asset_id": "studio-1018",
+        "schedule_name": "Customer sync daily",
+        "node_key": [
+          "customer_sync"
+        ],
+        "dependency_mode": "window_all",
+        "timeout": 3600
+      }
+    ]
+  }
 }
