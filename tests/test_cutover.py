@@ -11,7 +11,7 @@ from uuid import uuid4
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
-from cutover import CLUSTER_UID, PROJECT, STAGES, GkeTarget, deploy_next, mounted_matches, objects, publish, retain_overlays
+from cutover import CLUSTER_UID, PROJECT, STAGES, GkeTarget, deploy_next, mounted_matches, objects, publish, resource_env, retain_overlays
 
 
 class TargetBindingTests(TestCase):
@@ -53,6 +53,43 @@ class TargetBindingTests(TestCase):
                     former_target.guard()
 
 
+class NativePoolTests(TestCase):
+    def test_checks_target_pools_once_and_reports_missing_and_disabled(self):
+        target = GkeTarget("uat", "kubeconfig", "helm", "chart")
+        catalog = {"native.first": {"pool": "ready"}, "native.second": {"pool": "ready"},
+                   "native.third": {"pool": "disabled"}, "native.fourth": {"pool": "missing"}}
+        plan = {"configmaps": {"items": [{"data": {"catalog.json": json.dumps(catalog)}}]}}
+        with patch.object(target, "worker_python", return_value={"ready": -1, "disabled": 0}) as query:
+            with self.assertRaisesRegex(ValueError, "missing or disabled on target: disabled, missing"):
+                target.verify_native_pools(plan)
+            query.assert_called_once()
+            self.assertFalse(query.call_args.kwargs)
+            self.assertIn("required_pools = ['disabled', 'missing', 'ready']", query.call_args.args[0])
+
+
+class TargetSecretTests(TestCase):
+    def test_only_the_immutable_owned_secret_with_the_expected_key_is_accepted(self):
+        target = GkeTarget("uat", "kubeconfig", "helm", "chart")
+        uid = str(uuid4())
+        binding = {"configmap": "approved-resources", "credential": {
+            "name": "fineract-uat", "key": "auth-token", "uid": uid,
+        }}
+        plan = {"resource_binding": binding}
+        self.assertEqual(resource_env(binding)[1], {"name": "LAB_FINERACT_TOKEN", "valueFrom": {
+            "secretKeyRef": {"name": "fineract-uat", "key": "auth-token"},
+        }})
+        observed = f"{uid}|true|{PROJECT}|{STAGES['uat']}|fineract|true"
+        with patch.object(target, "run", return_value=observed) as run:
+            target.verify_resource_secret(plan)
+            self.assertEqual(run.call_args.args[1:6], ("get", "secret", "fineract-uat", "-n", target.namespace))
+            self.assertIn('if index .data "auth-token"', run.call_args.args[-1])
+            for invalid in (observed.replace(uid, str(uuid4())), observed.replace("|true|", "|false|", 1),
+                            observed.replace(STAGES["uat"], STAGES["prod"]), observed[:-4] + "false"):
+                run.return_value = invalid
+                with self.assertRaisesRegex(ValueError, "Secret version is unavailable"):
+                    target.verify_resource_secret(plan)
+
+
 class RuntimeOverlayTests(TestCase):
     def test_preview_and_apply_can_reuse_the_same_target_without_a_stale_renderer(self):
         target = GkeTarget("uat", "kubeconfig", "helm", "chart")
@@ -67,7 +104,8 @@ class RuntimeOverlayTests(TestCase):
             self.assertEqual((Path(apply) / "active.yaml").read_text(), "apply")
 
     def test_cutover_preserves_reviewed_images_and_dp_log_service(self):
-        log_host = {"name": "STUDIO_NATIVE_WORKSPACE_LOG_HOST", "value": "worker.uat.svc.cluster.local"}
+        log_host = {"name": "STUDIO_NATIVE_WORKSPACE_LOG_HOST", "value": "worker.sit.svc.cluster.local"}
+        log_port = {"name": "STUDIO_NATIVE_WORKSPACE_LOG_PORT", "value": "8793"}
 
         def manifest(tag):
             def workload(name, containers):
@@ -81,20 +119,25 @@ class RuntimeOverlayTests(TestCase):
                           for name in ("agent", "dp-server", "scheduler", "worker")]
             containers[1]["env"] = [{"name": "POD_NAME", "value": tag}]
             if tag == "active":
-                containers[1]["env"].append(log_host)
-            return yaml.safe_dump_all([
-                workload("studio-execution", containers),
-                workload("studio-execution-native-worker", [{"name": "worker", "image": f"native:{tag}"}]),
-            ])
+                containers[1]["env"].extend([log_host, log_port])
+            native = workload("studio-execution-native-worker", [{"name": "worker", "image": f"native:{tag}"}])
+            native["spec"]["template"]["metadata"] = {"labels": {"studio-release-lab-worker": "sit"}} if tag == "active" else {}
+            webserver = workload("studio-execution-native-webserver", [{"name": "webserver", "image": f"webserver:{tag}"}])
+            webserver["kind"] = "Deployment"
+            return yaml.safe_dump_all([workload("studio-execution", containers), native, webserver])
 
         merged = objects(retain_overlays(manifest("active"), manifest("chart")))
         containers = merged["StatefulSet", "studio-execution"]["spec"]["template"]["spec"]["containers"]
         self.assertEqual([c["image"] for c in containers], [
             "agent:chart", "dp-server:active", "scheduler:active", "worker:active",
         ])
-        self.assertEqual(containers[1]["env"], [{"name": "POD_NAME", "value": "chart"}, log_host])
+        self.assertEqual(containers[1]["env"], [{"name": "POD_NAME", "value": "chart"}, log_host, log_port])
         native = merged["StatefulSet", "studio-execution-native-worker"]["spec"]["template"]["spec"]["containers"]
         self.assertEqual([c["image"] for c in native], ["native:active"])
+        worker_template = merged["StatefulSet", "studio-execution-native-worker"]["spec"]["template"]
+        self.assertEqual(worker_template["metadata"]["labels"]["studio-release-lab-worker"], "sit")
+        webserver = merged["Deployment", "studio-execution-native-webserver"]["spec"]["template"]["spec"]["containers"][0]
+        self.assertEqual(webserver["image"], "webserver:active")
 
     def test_preserves_only_laboratory_service_profile_mounts(self):
         def render(active):
@@ -102,10 +145,14 @@ class RuntimeOverlayTests(TestCase):
             volumes = []
             if active:
                 dp["env"].append({"name":"STUDIO_DEV_TRIAL_SERVICE_PROFILES_FILE","value":"/profile/profiles.json"})
+                dp["env"].append({"name":"STUDIO_RELEASE_SERVICE_PROFILES_FILE","value":"/release/profiles.json"})
                 dp["volumeMounts"] = [{"name":name, "mountPath":f"/{name}", "readOnly":True}
-                                      for name in ("dev-trial-profile", "dev-trial-fineract-key", "unrelated")]
+                                      for name in ("dev-trial-profile", "dev-trial-fineract-key",
+                                                   "release-service-profiles", "release-service-credentials", "unrelated")]
                 volumes = [{"name":"dev-trial-profile", "configMap":{"name":"profile"}},
                            {"name":"dev-trial-fineract-key", "secret":{"secretName":"fixture"}},
+                           {"name":"release-service-profiles", "configMap":{"name":"profiles-v1"}},
+                           {"name":"release-service-credentials", "projected":{"sources":[]}},
                            {"name":"unrelated", "emptyDir":{}}]
             execution = {"containers":[dp, {"name":"scheduler","image":"scheduler:base"},
                                        {"name":"worker","image":"worker:base"}], "volumes":volumes}
@@ -117,7 +164,7 @@ class RuntimeOverlayTests(TestCase):
 
         output = objects(retain_overlays(render(True), render(False)))
         spec = output["StatefulSet", "studio-execution"]["spec"]["template"]["spec"]
-        expected = ["dev-trial-profile", "dev-trial-fineract-key"]
+        expected = ["dev-trial-profile", "dev-trial-fineract-key", "release-service-profiles", "release-service-credentials"]
         self.assertEqual([item["name"] for item in spec["volumes"]], expected)
         self.assertEqual([item["name"] for item in spec["containers"][0]["volumeMounts"]], expected)
 from manifest import digest
@@ -135,8 +182,9 @@ class CutoverTests(TestCase):
 
     def setUp(self):
         self.target = Mock(stage="uat", environment_id=STAGES["uat"])
-        self.target.manifest.side_effect = ["baseline", "baseline", "candidate"]
+        self.target.manifest.side_effect = ["baseline", "baseline", "baseline", "candidate"]
         self.target.values.return_value = {"generation": 3}
+        self.target.deployed_revision.return_value = 9
         self.target.render.side_effect = ["baseline", "candidate"]
         self.target.airflow_state.return_value = {
             "active_runs": 0, "active_tasks": 0, "scheduled_soon": [],
@@ -151,7 +199,7 @@ class CutoverTests(TestCase):
         }
         self.journal = Path(self.enterContext(TemporaryDirectory())) / "journal"
         self.enterContext(patch("cutover.prepare", return_value=self.plan))
-        self.enterContext(patch("cutover.objects", side_effect=lambda raw: raw))
+        self.enterContext(patch("cutover.objects", side_effect=lambda raw: {("fixture", "release"): {"manifest": raw}}))
         self.enterContext(patch("cutover.expected_changes"))
 
     def states(self):
@@ -162,6 +210,7 @@ class CutoverTests(TestCase):
                          "validated")
         self.target.apply_maps.assert_called_once_with(self.plan, dry_run=True)
         self.target.upgrade.assert_not_called()
+        self.target.verify_native_pools.assert_called_once_with(self.plan)
         self.studio.call.assert_not_called()
         self.assertFalse(self.journal.exists())
 
@@ -171,6 +220,32 @@ class CutoverTests(TestCase):
         self.assertEqual(self.states(), ["acquiring", "held", "upgrading", "verified", "open"])
         self.target.verify.assert_called_once_with(self.plan)
         self.assertEqual(self.studio.call.call_args.args, ("cutover/uat/resume", {"operation": result["operation"]}))
+
+    def test_native_schedule_is_held_and_prior_pauses_restored_after_verification(self):
+        old = {"native.daily": {"filename": "daily.py"},
+               "native.retired": {"filename": "retired.py"}}
+        incoming = {name: {"filename": filename, "sha256": "0" * 64, "release": {"tag": "release-first"}}
+                    for name, filename in (("native.daily", "daily.py"), ("native.new", "new.py"))}
+        self.plan["configmaps"]["items"][0]["data"] = {"catalog.json": json.dumps(incoming)}
+        self.target.native_catalog.return_value = old
+        idle = {"active_runs": 0, "active_tasks": 0, "scheduled_soon": []}
+        self.target.airflow_state.side_effect = [{**idle, "scheduled_soon": ["native.daily"]}, idle, idle]
+        snapshot = {"native.daily": False, "native.retired": True}
+        trace = Mock()
+        trace.attach_mock(self.target.native_dag_control, "control")
+        trace.attach_mock(self.target.upgrade, "upgrade")
+        trace.attach_mock(self.target.verify, "verify")
+        trace.attach_mock(self.studio.call, "studio")
+        self.target.native_dag_control.side_effect = [snapshot, True, True, True]
+        result = publish(self.target, self.studio, (), self.journal, apply=True, timeout=0)
+        self.assertEqual(result["native_boundary"]["snapshot"], snapshot)
+        self.assertEqual(result["native_boundary"]["restore"], {"native.daily": False, "native.new": True})
+        checkpoints = [json.loads(row) for row in self.journal.read_text().splitlines()]
+        self.assertEqual(checkpoints[-2]["native_boundary"]["restore"], result["native_boundary"]["restore"])
+        actions = [call.args[0] if call[0] == "control" else call[0] for call in trace.mock_calls]
+        self.assertEqual([action for action in actions if action != "studio"],
+                         ["snapshot", "pause", "upgrade", "verify", "verify", "restore"])
+        self.assertTrue(trace.mock_calls[-1].args[0].endswith("/resume"))
 
     def test_hold_pins_the_resource_plan_until_activation_is_verified(self):
         binding = {"id": "resource-plan-id", "revision": "resource-revision"}
@@ -225,6 +300,46 @@ class CutoverTests(TestCase):
         self.assertTrue((state / f"{operation}.jsonl").is_file())
         self.target.upgrade.assert_called_once()
 
+    def test_runner_replays_the_failure_report_before_resuming_the_same_journal(self):
+        operation, plan_id, request_id = (str(uuid4()) for _ in range(3))
+        work = {"tag": "release-first", "request_id": request_id, "resource_plan_id": plan_id,
+                "operation": operation, "recovery_reporting": True}
+        reports = []
+        queued = True
+
+        def studio(path, data=None, **options):
+            nonlocal queued
+            if path.startswith("automatic-deployment/"):
+                return {"deployment": work if queued else None}
+            self.assertTrue(path.endswith("/deployment-failure"), path)
+            reports.append(data)
+            if len(reports) == 1:
+                raise ValueError("Response was lost")
+            queued = False
+            return {"failure_id": data["failure_id"]}
+
+        def fail(target, client, inputs, journal, **values):
+            journal.write_text(json.dumps({"state": "upgrading", "operation": operation,
+                                           "release_request_id": request_id}) + "\n")
+            raise ValueError("Helm interrupted")
+
+        self.studio.call.side_effect = studio
+        state = self.journal.parent
+        with patch("cutover.publish", side_effect=fail) as run:
+            with self.assertRaisesRegex(ValueError, "Response was lost"):
+                deploy_next(self.target, self.studio, (), state, 0)
+            outcome = deploy_next(self.target, self.studio, (), state, 0)
+            self.assertEqual(outcome["state"], "recovery_required")
+            self.assertEqual(reports[0], reports[1])
+            self.assertEqual(deploy_next(self.target, self.studio, (), state, 0)["state"],
+                             "waiting_for_approved_deployment")
+            run.assert_called_once()
+        queued = True
+        with patch("cutover.publish", return_value={"operation": operation}) as resumed:
+            deploy_next(self.target, self.studio, (), state, 0)
+        self.assertEqual(resumed.call_args.args[3], state / f"{operation}.jsonl")
+        self.assertEqual(resumed.call_args.kwargs["queued_deployment"], work)
+
     def test_scheduled_run_due_during_cutover_aborts_before_mutation(self):
         self.target.airflow_state.return_value["scheduled_soon"] = ["daily"]
         with self.assertRaisesRegex(ValueError, "schedule is due"):
@@ -256,7 +371,7 @@ class CutoverTests(TestCase):
         self.target.values.return_value = {"generation": 4}
         self.target.manifest.side_effect = ["candidate", "candidate", "candidate"]
         self.target.render.side_effect = ["candidate", "unrelated"]
-        with self.assertRaisesRegex(ValueError, "has not installed the planned release"):
+        with self.assertRaisesRegex(ValueError, "candidate differs from the recorded upgrade"):
             publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
         self.target.manifest.side_effect = ["candidate", "candidate", "candidate"]
         self.target.render.side_effect = ["candidate", "candidate"]
@@ -265,6 +380,55 @@ class CutoverTests(TestCase):
         self.assertEqual(result["state"], "open")
         self.target.upgrade.assert_called_once()
         self.assertEqual(self.target.apply_maps.call_count, 2)
+
+    def test_resume_after_helm_rollback_reuses_verified_migration_and_operation(self):
+        migration = {"id": "create_customer", "definition_sha256": "a" * 64}
+        self.plan.update(deployment_mode="automatic",
+                         resource_binding={"id": "plan", "revision": "config", "migrations": [migration]})
+        work = {"operation": str(uuid4()), "resource_plan_id": "plan"}
+        self.target.upgrade.side_effect = [ValueError("Atomic upgrade rolled back"), None]
+        migrations = []
+
+        def respond(path, data, **_):
+            if path.endswith("/migrate"):
+                migrations.append(data["operation"])
+                return {**data, "migrations": [{**migration, "state": "applied"}]}
+            return {**data, "state": "open" if path.endswith("/resume") else "held",
+                    "pending_dispatches": 0, "migrations_verified": bool(migrations)}
+
+        self.studio.call.side_effect = respond
+        options = {"apply": True, "timeout": 0, "release_request_id": "request",
+                   "deployment_mode": "automatic", "queued_deployment": work}
+        with self.assertRaisesRegex(ValueError, "Atomic upgrade rolled back"):
+            publish(self.target, self.studio, (), self.journal, **options)
+        self.assertEqual(self.states()[-1], "upgrading")
+        self.assertFalse(any(call.args[0].endswith("/resume") for call in self.studio.call.call_args_list))
+
+        self.target.deployed_revision.side_effect = ValueError("Helm has not settled")
+        self.target.manifest.side_effect = ["baseline"]
+        self.target.render.side_effect = ["baseline", "candidate"]
+        with self.assertRaisesRegex(ValueError, "has not settled"):
+            publish(self.target, self.studio, (), self.journal, **options)
+
+        self.target.deployed_revision.side_effect = None
+        self.target.deployed_revision.return_value = 11
+        self.target.values.return_value = {"generation": 3, "unexpected_setting": True}
+        self.target.manifest.side_effect = ["baseline"]
+        self.target.render.side_effect = ["baseline", "candidate"]
+        with self.assertRaisesRegex(ValueError, "original Helm baseline"):
+            publish(self.target, self.studio, (), self.journal, **options)
+        self.target.upgrade.assert_called_once()
+
+        self.target.values.return_value = {"generation": 3}
+        self.target.manifest.side_effect = ["baseline", "baseline", "baseline", "candidate"]
+        self.target.render.side_effect = ["baseline", "candidate"]
+        result = publish(self.target, self.studio, (), self.journal, **options)
+        self.assertEqual(result["state"], "open")
+        self.assertEqual(result["operation"], work["operation"])
+        self.assertEqual(result["execution_generation"], 4)
+        self.assertEqual(result["migrations"], [{**migration, "state": "applied"}])
+        self.assertEqual(migrations, [work["operation"]])
+        self.assertEqual(self.target.upgrade.call_count, 2)
 
     def test_resume_pins_the_airflow_job_switch_after_target_readback(self):
         self.plan["resource_binding"] = {"id": "plan", "revision": "config"}
@@ -396,12 +560,12 @@ class CutoverTests(TestCase):
             publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
         self.assertEqual(self.states(), ["acquiring"])
         self.target.upgrade.assert_not_called()
-        self.target.manifest.side_effect = ["baseline", "baseline", "candidate"]
+        self.target.manifest.side_effect = ["baseline", "baseline", "baseline", "candidate"]
         self.target.render.side_effect = ["baseline", "candidate"]
         with self.assertRaisesRegex(ValueError, "Reconcile the existing release journal"):
             publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="other")
         self.assertEqual(len(submitted), 1)
-        self.target.manifest.side_effect = ["baseline", "baseline", "candidate"]
+        self.target.manifest.side_effect = ["baseline", "baseline", "baseline", "candidate"]
         self.target.render.side_effect = ["baseline", "candidate"]
         result = publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
         self.assertEqual(self.states(), ["acquiring", "held", "upgrading", "verified", "open"])
@@ -453,9 +617,34 @@ class CutoverTests(TestCase):
         self.studio.call.side_effect = respond
         with self.assertRaisesRegex(ValueError, "in-flight work"):
             publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
+        self.assertFalse(any(call.args[0].endswith("/stop-next-workflow") for call in self.studio.call.call_args_list))
         self.target.align_studio_dags.assert_not_called()
         self.target.upgrade.assert_not_called()
         self.assertEqual(self.states()[-1], "aborted-before-upgrade")
+
+    def test_configured_automatic_stop_runs_before_upgrade_and_uses_the_same_hold(self):
+        self.plan["resource_binding"] = {"id": "plan", "revision": "config"}
+        stops = []
+
+        def respond(path, data, **kwargs):
+            action = path.rsplit("/", 1)[-1]
+            if action == "stop-next-workflow":
+                self.target.upgrade.assert_not_called()
+                self.assertTrue(kwargs["release_flow"])
+                self.assertGreater(kwargs["timeout"], 0)
+                stops.append(data["operation"])
+                return {"state": "confirmed", "job_id": "17", "run_id": "scheduled__old"}
+            if action == "resume":
+                return {**data, "state": "open"}
+            return {**data, "state": "held", "pending_dispatches": 0,
+                    "pending_workflow_runs": 0 if stops else 1, "automatic_workflow_stop": True}
+
+        self.studio.call.side_effect = respond
+        with patch("cutover.time.sleep"):
+            result = publish(self.target, self.studio, (), self.journal, apply=True, timeout=15,
+                             release_request_id="request")
+        self.assertEqual(stops, [result["operation"]])
+        self.target.upgrade.assert_called_once()
 
     def test_migration_waits_for_the_target_receipt_before_helm(self):
         self.target.environment_id = "12345"
@@ -464,11 +653,12 @@ class CutoverTests(TestCase):
         migration = {"id": "create_customer", "definition_sha256": "a" * 64}
         self.plan["resource_binding"] = {"id": "plan", "revision": "config", "migrations": [migration]}
         calls = []
-        def respond(path, data, **_):
+        def respond(path, data, **kwargs):
             self.assertTrue(path.startswith("requests/request/targets/12345/"), path)
             action = path.rsplit("/", 1)[-1]
             calls.append(action)
             if action == "migrate":
+                self.assertEqual(kwargs["timeout"], 600)
                 self.target.upgrade.assert_not_called()
                 return {**data, "migrations": [{**migration, "state": "applied"}]}
             return {**data, "state": "open" if action == "resume" else "held",
@@ -496,7 +686,7 @@ class CutoverTests(TestCase):
             publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
         self.assertEqual(self.states()[-1], "migrating")
         self.target.upgrade.assert_not_called()
-        self.target.manifest.side_effect = ["baseline", "baseline", "candidate"]
+        self.target.manifest.side_effect = ["baseline", "baseline", "baseline", "candidate"]
         self.target.render.side_effect = ["baseline", "candidate"]
         publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
         self.assertEqual(attempts, [attempts[0], attempts[0]])
@@ -522,7 +712,7 @@ class CutoverTests(TestCase):
         self.assertEqual(held["state"], "held")
         self.target.airflow_state.side_effect = None
         self.target.airflow_state.return_value = active
-        self.target.manifest.side_effect = ["baseline", "baseline", "candidate"]
+        self.target.manifest.side_effect = ["baseline", "baseline", "baseline", "candidate"]
         self.target.render.side_effect = ["baseline", "candidate"]
         result = publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
         self.assertEqual(result["operation"], held["operation"])

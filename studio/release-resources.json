@@ -2,6 +2,18 @@
   "connections": [],
   "dbt_profiles": ["release_models", "release_spark_models"],
   "default_tables": {
+    "mysql.customer": {
+      "connection": "mysql_customer_source",
+      "table": "customer"
+    },
+    "ods.lab_mysql_customer": {
+      "connection": "rehearsal_spark",
+      "table": "lab_mysql_customer"
+    },
+    "ads.lab_mysql_customer_risk": {
+      "connection": "rehearsal_spark",
+      "table": "lab_mysql_customer_risk"
+    },
     "ods.lab_batch_ingestion": {
       "connection": "rehearsal_db",
       "table": "lab_batch_ingestion"
@@ -18,6 +30,10 @@
       "connection": "rehearsal_db",
       "table": "release_customer"
     },
+    "ods.lab_iceberg_release_customer": {
+      "connection": "rehearsal_spark",
+      "table": "lab_iceberg_release_customer"
+    },
     "ads.spark_release_catalog_probe": {
       "connection": "rehearsal_spark",
       "table": "spark_release_catalog_probe"
@@ -25,12 +41,133 @@
   },
   "execution_identity": false,
   "format": 1,
-  "read_tables": ["ods.release_input", "ods.release_customer"],
+  "read_tables": ["ads.spark_release_catalog_probe", "ods.release_input", "ods.release_customer", "mysql.customer", "ods.lab_mysql_customer"],
   "secrets": [],
   "services": [
     "fineract_api"
   ],
   "sql_migrations": {
+    "lab_mysql_customer_create": {
+      "target": "ods.lab_mysql_customer",
+      "file": "studio/migrations/lab_mysql_customer_create.sql",
+      "before": [],
+      "after": [
+        {
+          "name": "customer_id",
+          "type": "BIGINT",
+          "nullable": false
+        },
+        {
+          "name": "business_date",
+          "type": "DATE",
+          "nullable": false
+        }
+      ]
+    },
+    "lab_mysql_customer_add_risk": {
+      "target": "ods.lab_mysql_customer",
+      "file": "studio/migrations/lab_mysql_customer_add_risk.sql",
+      "depends_on": [
+        "lab_mysql_customer_create"
+      ],
+      "before": [
+        {
+          "name": "customer_id",
+          "type": "BIGINT",
+          "nullable": false
+        },
+        {
+          "name": "business_date",
+          "type": "DATE",
+          "nullable": false
+        }
+      ],
+      "after": [
+        {
+          "name": "customer_id",
+          "type": "BIGINT",
+          "nullable": false
+        },
+        {
+          "name": "business_date",
+          "type": "DATE",
+          "nullable": false
+        },
+        {
+          "name": "risk_level",
+          "type": "STRING",
+          "nullable": true
+        }
+      ]
+    },
+    "lab_create_iceberg_release_customer": {
+      "after": [
+        {
+          "name": "customer_id",
+          "type": "BIGINT",
+          "nullable": false
+        }
+      ],
+      "before": [],
+      "depends_on": [],
+      "file": "studio/migrations/lab_create_iceberg_release_customer.sql",
+      "risk": "standard",
+      "target": "ods.lab_iceberg_release_customer"
+    },
+    "lab_add_iceberg_risk_band": {
+      "after": [
+        {
+          "name": "customer_id",
+          "type": "BIGINT",
+          "nullable": false
+        },
+        {
+          "name": "risk_band",
+          "type": "STRING",
+          "nullable": true
+        }
+      ],
+      "before": [
+        {
+          "name": "customer_id",
+          "type": "BIGINT",
+          "nullable": false
+        }
+      ],
+      "depends_on": [
+        "lab_create_iceberg_release_customer"
+      ],
+      "file": "studio/migrations/lab_add_iceberg_risk_band.sql",
+      "risk": "standard",
+      "target": "ods.lab_iceberg_release_customer"
+    },
+    "lab_add_combined_review_marker": {
+      "after": [
+        {
+          "name": "customer_id",
+          "nullable": false,
+          "type": "BIGINT"
+        },
+        {
+          "name": "review_marker",
+          "nullable": true,
+          "type": "BIGINT"
+        }
+      ],
+      "before": [
+        {
+          "name": "customer_id",
+          "nullable": false,
+          "type": "BIGINT"
+        }
+      ],
+      "depends_on": [
+        "lab_git_review_customer"
+      ],
+      "file": "studio/migrations/lab_add_combined_review_marker.sql",
+      "risk": "standard",
+      "target": "ods.lab_git_review_customer"
+    },
     "create_lab_batch_ingestion": {
       "after": [
         {
@@ -133,6 +270,43 @@
       "file": "studio/migrations/lab_git_review_customer.sql",
       "risk": "standard",
       "target": "ods.lab_git_review_customer"
+    },
+    "lab_add_recovery_marker": {
+      "after": [
+        {
+          "name": "customer_id",
+          "nullable": false,
+          "type": "BIGINT"
+        },
+        {
+          "name": "review_marker",
+          "nullable": true,
+          "type": "BIGINT"
+        },
+        {
+          "name": "recovery_marker",
+          "nullable": true,
+          "type": "BIGINT"
+        }
+      ],
+      "before": [
+        {
+          "name": "customer_id",
+          "nullable": false,
+          "type": "BIGINT"
+        },
+        {
+          "name": "review_marker",
+          "nullable": true,
+          "type": "BIGINT"
+        }
+      ],
+      "depends_on": [
+        "lab_add_combined_review_marker"
+      ],
+      "file": "studio/migrations/lab_add_recovery_marker.sql",
+      "risk": "standard",
+      "target": "ods.lab_git_review_customer"
     }
   },
   "variables": {
@@ -140,6 +314,8 @@
     "lab_customer_sample_limit": {"type": "integer", "default": 2, "runtime_override": true}
   },
   "write_tables": [
+    "ods.lab_mysql_customer",
+    "ads.lab_mysql_customer_risk",
     "ods.lab_batch_ingestion",
     "ods.lab_git_review_customer",
     "ods.release_customer",

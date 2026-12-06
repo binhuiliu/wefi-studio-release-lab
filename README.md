@@ -9,6 +9,12 @@ Public rehearsal repository for our GKE DEV → UAT → PROD workflow. PROD is a
 
 For local verification, install `requirements.lock` under Python 3.11 and use a clean `AIRFLOW_HOME` for each case in `tests/run_airflow.py` (`success`, `failed`, `reconciled`, `retry`). For release verification, use `python release/manifest.py release-v0.1.0`; compare the result in each target with `--expected-manifest` and `--environment-config`.
 
+### Target service probes
+
+The target DP Server reads an operator-managed profile from `STUDIO_RELEASE_SERVICE_PROFILES_FILE`, keyed by Studio project ID, environment ID and service alias. The profile fixes the exact base URL, a read-only GET path and its expected status. A profile can reference a bearer token file mounted read-only. When the Studio resource declares a credential, the profile must match its provider, name, key and version. Store Secret references and tokens in the execution environment. Keep them out of the Git release.
+
+The lab Fineract mock accepts a read-only lookup of a reserved operation ID. Its authenticated response is 404 and the same lookup without credentials returns 401. Both are verified before an authenticated check passes. When the release has no credential binding, a target-managed probe identity can verify reachability. The cutover renderer preserves the dedicated `release-service-profiles` and `release-service-credentials` mounts across Git releases.
+
 Read-only Git credentials and target secrets are provisioned separately. Keep all real credentials and customer source files outside this repository.
 
 For GKE preflight, `python lab/render_kubernetes.py dev` renders only the
@@ -51,6 +57,18 @@ render and server-side ConfigMap dry run. The renderer retains the live DP
 Server image and Native Worker service bindings. Changes outside the intended
 publication fields stop the operation.
 
+For the rehearsal Fineract connection, create a target-local immutable
+Kubernetes Secret and label it with `studio-release-lab-project`,
+`studio-release-lab-environment` and `studio-release-lab-credential=fineract`.
+In Studio, bind the Fineract service to a Secret reference whose provider
+is `kubernetes`, key is the token data key, and version is the Kubernetes
+object UID. Preflight binds the exact environment configuration revision
+and checks ownership, UID, immutability and key presence. Kubernetes
+projects the token directly into the Native Worker. The publisher only
+records the reference, and confirms the worker can authenticate to the
+target mock before resuming dispatch. Rotate the credential by creating a
+new immutable Secret and approving the new environment configuration.
+
 For an independent Studio control plane, pass its `--project-id`, production
 `--environment-id`, and the release request ID created by the receiving Studio.
 Pass `--namespace` when the target runs in a separate rehearsal namespace.
@@ -64,10 +82,16 @@ Run `python release/cutover.py uat --help` for the required inputs. Preview the
 release first. When the target has no direct manual runs being submitted,
 repeat with `--apply --journal <new-local-file>`. Studio holds new native
 dispatches while earlier dispatches reconcile. Airflow checks active runs,
-active task instances and schedules due during the cutover window. The tool
-installs the immutable ConfigMaps, checks the live Helm manifest, and verifies
-the mounted catalog and source bytes in both Scheduler and Worker. Studio
-resumes after those checks and the read-only mock connectivity checks pass.
+active task instances and schedules due during the cutover window. After
+in-flight work drains, the runner pauses native DAGs owned by the installed
+catalog and stages new DAGs as paused before Scheduler can discover them.
+An unrelated schedule due during this window still blocks the release.
+The runner installs the immutable ConfigMaps, checks the live Helm manifest,
+and verifies the catalog and source bytes in Scheduler and Worker plus the
+approved release recorded in each serialized native DAG. It then restores
+prior pause states for retained DAGs, keeps retired DAGs paused, and leaves
+new DAGs paused for explicit activation. Studio resumes after the verification
+and read-only mock connectivity checks pass.
 Activate and manually trigger the first PROD rehearsal separately.
 
 For a managed intermediate environment, pass its local namespace name and
@@ -99,11 +123,16 @@ local package. The Git checkout and `--manifest` are required for Git-based
 requests and are optional for package-based requests.
 
 If Helm or post-upgrade verification fails, retain the local journal and
-keep new dispatches paused. Reconcile the exact Helm revision and the
-Scheduler and Worker mounts before resuming through the Studio cutover API
-with the operation UUID from the journal and the original operator account.
-For an intentional rollback, use the older approved Tag and manifest with
-the current environment configuration.
+keep new dispatches paused. For automatic deployments, authorize recovery
+on the Studio release request. The runner resumes the queued operation
+with its recorded generation and migration receipts. If Helm installed the
+candidate, the runner verifies its mounts and continues activation. If Helm
+settled on the original manifest and values after an atomic rollback, the
+runner retries the pinned candidate upgrade. A pending Helm revision or
+different manifest, configuration or candidate requires reconciliation.
+For other managed deployments, use the original operation journal and
+operator account. For an intentional rollback, select the older approved
+Tag and manifest with the current environment configuration.
 
 ### 跨控制面自动发布的内部 HTTPS
 
@@ -121,3 +150,30 @@ CA 的公开证书，通过 `STUDIO_RELEASE_PEER_CA_BUNDLES` 配置
 ```sh
 python3 lab/render_release_peer.py studio-release-lab-target --image "$PINNED_STUDIO_WEB_IMAGE"
 ```
+
+### MySQL 到 Iceberg 的业务演练
+
+`lab/fixtures/mysql_customer_seed.sql` 用于空的演练 MySQL 数据库。导入后，在每个
+Studio 环境把 `mysql_customer_source` 绑定到该环境独立的只读 MySQL 连接，
+并在连接映射中指定演练数据库。目标 Iceberg 表使用环境的
+`rehearsal_spark` 连接和自己的 Catalog／Schema，下游模型由
+`release_spark_models` 指向该环境的 dbt 目标。各环境自行配置连接凭据。
+
+选择完整 Git 版本后，预检应确认 MySQL 源表可读，Iceberg 目标的读检查会在
+发布阶段 SQL 创建目标后进行。客户同步和风险模型均配置为每日 03:00 UTC。
+风险模型等待同一调度区间的 `customer_sync` 成功，最长等待一小时。
+在 DEV、UAT 和隔离 PROD 的「项目设置 → 环境资源」为 `studio-1018` 和
+`studio-1019` 设置工作流激活覆盖为 `paused`，确认目标配置版本后再接收演练 Tag。
+定时验收只在批准的隔离环境中开启。选定 03:00 UTC 时段，读回上游同步与模型批次，
+随后恢复两项暂停设置。
+
+已部署 02:00 基线的 UAT 演练先等待 12 月 7 日 02:00 UTC 自然批次完成，
+确认 12 月 6 日的双列结果，之后停旧调度并切换。新版本以 12 月 8 日
+03:00 UTC 作为首个触发点，读取 12 月 7 日的两条合成源记录。已有演练库只增补该日
+源记录，保留 12 月 6 日的历史。新增列对旧记录为 NULL，03:00 新批次的风险等级
+必须完整。旧 Tag 回退不删除 risk_level，也不补写历史记录。
+
+每次同步以调度区间起点的 UTC 日期为业务日，按「客户 ID + 业务日」写入 Iceberg。
+从空表验证时，可显式运行 2026-12-05 和 2026-12-06 两个区间，再重跑 12 月 5 日。
+ODS 和风险模型应各保留四条记录。客户 1 在两个业务日分别为 `HIGH` 和 `MEDIUM`，
+12 月 4 日的边界样本不应进入目标表。

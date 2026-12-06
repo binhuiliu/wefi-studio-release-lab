@@ -1,0 +1,29 @@
+{
+  "format": 1,
+  "asset_id": "studio-1019",
+  "kind": "data_model_pipeline",
+  "name": "Release Lab MySQL risk model",
+  "dbt_profile": "release_spark_models",
+  "dbt_project": "mysql_customer_lab",
+  "models": [
+    "lab_mysql_customer_risk"
+  ],
+  "schedule": {
+    "cron": "0 3 * * *",
+    "timezone": "UTC",
+    "start_at": "2026-12-08T03:00:00",
+    "name": "Customer risk daily",
+    "dependencies": [
+      {
+        "target_source": "studio",
+        "asset_id": "studio-1018",
+        "schedule_name": "Customer sync daily",
+        "node_key": [
+          "customer_sync"
+        ],
+        "dependency_mode": "window_all",
+        "timeout": 3600
+      }
+    ]
+  }
+}

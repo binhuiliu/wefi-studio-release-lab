@@ -16,6 +16,7 @@ from uuid import uuid4
 import yaml
 
 from manifest import canonical, digest
+from native_cutover import NATIVE_DAG_CONTROL, READ_CATALOG, candidate_provenance, publication_paths
 from studio_target import Studio, prepare
 from target_bundle import execution_namespace, receipt_id
 
@@ -47,6 +48,19 @@ cutoff = datetime.now(timezone.utc) + timedelta(minutes=35)
 print(json.dumps({"active_runs": active, "active_tasks": tasks,
                   "scheduled_dags": {name: date.isoformat() for name, date in scheduled},
                   "scheduled_soon": [name for name, date in scheduled if date <= cutoff]}))
+"""
+
+AIRFLOW_POOLS = """
+import json, os
+from pathlib import Path
+for filename in ("STUDIO_AIRFLOW_ENV_FILE", "STUDIO_AIRFLOW_SETTINGS_FILE"):
+    values = json.loads(Path(os.environ[filename]).read_text())
+    os.environ.update({key: value for key, value in values.items() if key.startswith("AIRFLOW__")})
+from airflow.models.pool import Pool
+from airflow.utils.session import create_session
+with create_session() as db:
+    rows = db.query(Pool.pool, Pool.slots).filter(Pool.pool.in_(required_pools)).all()
+print(json.dumps(dict(rows)))
 """
 
 ALIGN_STUDIO_DAGS = """
@@ -165,12 +179,19 @@ def objects(manifest):
 
 
 RESOURCE_ENVIRONMENT = "LAB_FINERACT_URL"
+RESOURCE_CREDENTIAL = "LAB_FINERACT_TOKEN"
+RESOURCE_BINDING_ENV = {RESOURCE_ENVIRONMENT, RESOURCE_CREDENTIAL}
 
 
 def resource_env(binding):
-    return {"name": RESOURCE_ENVIRONMENT, "valueFrom": {
+    environment = [{"name": RESOURCE_ENVIRONMENT, "valueFrom": {
         "configMapKeyRef": {"name": binding["configmap"], "key": RESOURCE_ENVIRONMENT},
-    }}
+    }}]
+    if secret := binding.get("credential"):
+        environment.append({"name": RESOURCE_CREDENTIAL, "valueFrom": {
+            "secretKeyRef": {"name": secret["name"], "key": secret["key"]},
+        }})
+    return environment
 
 
 def native_worker(manifest):
@@ -182,8 +203,8 @@ def retain_overlays(active_manifest, rendered_manifest, resource_overlay=None):
     active = objects(active_manifest)
     rendered = objects(rendered_manifest)
 
-    def get_container(manifest, workload, name):
-        workload_spec = manifest[("StatefulSet", workload)]["spec"]["template"]["spec"]
+    def get_container(manifest, workload, name, kind="StatefulSet"):
+        workload_spec = manifest[(kind, workload)]["spec"]["template"]["spec"]
         return next(container for container in workload_spec["containers"] if container["name"] == name)
 
     for workload, name, field in (("studio-execution", "dp-server", "image"),
@@ -195,16 +216,31 @@ def retain_overlays(active_manifest, rendered_manifest, resource_overlay=None):
         after = get_container(rendered, workload, name)
         if field in before:
             after[field] = before[field]
-    profile_env = "STUDIO_DEV_TRIAL_SERVICE_PROFILES_FILE"
-    configured_dp_env = {"STUDIO_NATIVE_WORKSPACE_LOG_HOST", "RECURVE_HOME", "RECURVE__ENVIRONMENT_ID", profile_env}
+    webserver = "studio-execution-native-webserver"
+    if ("Deployment", webserver) in active and ("Deployment", webserver) in rendered:
+        before = get_container(active, webserver, "webserver", kind="Deployment")
+        after = get_container(rendered, webserver, "webserver", kind="Deployment")
+        after["image"] = before["image"]
+    worker_key = ("StatefulSet", "studio-execution-native-worker")
+    worker_label = "studio-release-lab-worker"
+    old_labels = active[worker_key]["spec"]["template"].get("metadata", {}).get("labels", {})
+    if worker_label in old_labels:
+        template = rendered[worker_key]["spec"]["template"]
+        template.setdefault("metadata", {}).setdefault("labels", {})[worker_label] = old_labels[worker_label]
+    profile_mounts = {
+        "STUDIO_DEV_TRIAL_SERVICE_PROFILES_FILE": {"dev-trial-profile", "dev-trial-fineract-key"},
+        "STUDIO_RELEASE_SERVICE_PROFILES_FILE": {"release-service-profiles", "release-service-credentials"},
+    }
+    configured_dp_env = {"STUDIO_NATIVE_WORKSPACE_LOG_HOST", "STUDIO_NATIVE_WORKSPACE_LOG_PORT",
+                         "RECURVE_HOME", "RECURVE__ENVIRONMENT_ID", *profile_mounts}
     active_dp = get_container(active, "studio-execution", "dp-server")
     approved = [env for env in active_dp.get("env", []) if env["name"] in configured_dp_env]
     if approved:
         dp = get_container(rendered, "studio-execution", "dp-server")
         names = {env["name"] for env in approved}
         dp["env"] = [env for env in dp.get("env", []) if env["name"] not in names] + approved
-        if profile_env in names:
-            profile_volumes = {"dev-trial-profile", "dev-trial-fineract-key"}
+        profile_volumes = {volume for name in names & profile_mounts.keys() for volume in profile_mounts[name]}
+        if profile_volumes:
             active_spec = active["StatefulSet", "studio-execution"]["spec"]["template"]["spec"]
             rendered_spec = rendered["StatefulSet", "studio-execution"]["spec"]["template"]["spec"]
             for before, after, field in ((active_dp, dp, "volumeMounts"), (active_spec, rendered_spec, "volumes")):
@@ -214,10 +250,10 @@ def retain_overlays(active_manifest, rendered_manifest, resource_overlay=None):
     worker = native_worker(rendered)
     active_worker = native_worker(active)
     if resource_overlay is None:
-        retained = [env for env in active_worker.get("env", []) if env["name"] == RESOURCE_ENVIRONMENT]
+        retained = [env for env in active_worker.get("env", []) if env["name"] in RESOURCE_BINDING_ENV]
     else:
-        retained = [resource_env(resource_overlay["binding"])] if resource_overlay["binding"] else []
-    worker["env"] = [env for env in worker.get("env", []) if env["name"] != RESOURCE_ENVIRONMENT] + retained
+        retained = resource_env(resource_overlay["binding"]) if resource_overlay["binding"] else []
+    worker["env"] = [env for env in worker.get("env", []) if env["name"] not in RESOURCE_BINDING_ENV] + retained
     return yaml.safe_dump_all(rendered.values())
 
 
@@ -320,12 +356,12 @@ def expected_changes(previous, candidate, current_values, plan):
                 container["volumeMounts"] = old_mounts
     previous_worker = native_worker(old)
     candidate_worker = native_worker(new)
-    expected_resource_env = [resource_env(plan["resource_binding"])] if plan.get("resource_binding") else []
-    candidate_resource_env = [env for env in candidate_worker["env"] if env["name"] == RESOURCE_ENVIRONMENT]
+    expected_resource_env = resource_env(plan["resource_binding"]) if plan.get("resource_binding") else []
+    candidate_resource_env = [env for env in candidate_worker["env"] if env["name"] in RESOURCE_BINDING_ENV]
     if candidate_resource_env != expected_resource_env:
         raise ValueError("Target chart did not apply the approved resource binding")
-    candidate_worker["env"] = [env for env in candidate_worker["env"] if env["name"] != RESOURCE_ENVIRONMENT]
-    previous_worker["env"] = [env for env in previous_worker["env"] if env["name"] != RESOURCE_ENVIRONMENT]
+    candidate_worker["env"] = [env for env in candidate_worker["env"] if env["name"] not in RESOURCE_BINDING_ENV]
+    previous_worker["env"] = [env for env in previous_worker["env"] if env["name"] not in RESOURCE_BINDING_ENV]
     if old != new:
         raise ValueError(f"Chart changes fields outside this publication: {[key for key in old if old[key] != new[key]]}")
 
@@ -398,6 +434,21 @@ class GkeTarget:
     def airflow_state(self):
         return self.worker_python(AIRFLOW_STATE)
 
+    def native_catalog(self):
+        scheduler = self.worker_python(READ_CATALOG, scheduler=True)
+        if scheduler != self.worker_python(READ_CATALOG):
+            raise ValueError("Scheduler and Worker disagree on the installed native catalog")
+        return scheduler
+
+    def native_dag_control(self, action, boundary, *, states=None, provenance=None):
+        code = (f"action = {action!r}\nold_paths = {boundary['old_paths']!r}\n"
+                f"new_paths = {boundary['new_paths']!r}\nstates = {states!r}\n"
+                f"provenance = {provenance!r}\n") + NATIVE_DAG_CONTROL
+        result = self.worker_python(code)
+        if action == "restore" and result != states:
+            raise ValueError("Airflow did not read back the requested native DAG pause states")
+        return result
+
     def studio_dag_pauses(self, jobs, desired=None, *, require_idle=False):
         if not jobs or not all(isinstance(key, str) and re.fullmatch(r"[1-9][0-9]{0,19}", key) for key in jobs):
             raise ValueError("Invalid retiring Studio scheduler jobs")
@@ -433,10 +484,38 @@ class GkeTarget:
                 raise ValueError("Airflow has not serialized the registered Studio workflow DAGs")
             time.sleep(5)
 
+    def verify_native_pools(self, plan):
+        catalog = json.loads(plan["configmaps"]["items"][0]["data"]["catalog.json"])
+        required_pools = sorted({policy["pool"] for policy in catalog.values()})
+        if not required_pools:
+            return
+        slots = self.worker_python(f"required_pools = {required_pools!r}\n" + AIRFLOW_POOLS)
+        unavailable = [name for name in required_pools if slots.get(name, 0) == 0]
+        if unavailable:
+            raise ValueError("Native DAG pools missing or disabled on target: " + ", ".join(unavailable))
+
     def verify_bindings(self):
         check = "import os\nos.environ['STUDIO_MOCK_BINDING_NAMESPACE'] = " + repr(self.namespace) + "\n" + MOCK_BINDINGS
         if self.worker_python(check) != {"fineract": True, "dfbm": True}:
             raise ValueError("Native Worker cannot read both environment-local mock services")
+
+    def verify_resource_secret(self, plan):
+        binding = plan.get("resource_binding") or {}
+        if not (credential := binding.get("credential")):
+            return
+        # kubectl prints metadata and a boolean only. The token is projected by Kubernetes.
+        key = json.dumps(credential["key"])
+        query = (
+            '{{.metadata.uid}}|{{.immutable}}|{{index .metadata.labels "studio-release-lab-project"}}|'
+            '{{index .metadata.labels "studio-release-lab-environment"}}|'
+            '{{index .metadata.labels "studio-release-lab-credential"}}|'
+            f'{{{{if index .data {key}}}}}true{{{{else}}}}false{{{{end}}}}'
+        )
+        observed = self.run(self.kube, "get", "secret", credential["name"], "-n", self.namespace,
+                            "-o", f"go-template={query}").strip()
+        expected = f"{credential['uid']}|true|{self.project_id}|{self.environment_id}|fineract|true"
+        if observed != expected:
+            raise ValueError("The approved Secret version is unavailable or is not owned by this target")
 
     def render(self, values_file):
         return self.run(self.helm, "template", self.namespace, self.chart, "--is-upgrade", "-f", str(values_file),
@@ -445,6 +524,12 @@ class GkeTarget:
     def apply_maps(self, plan, dry_run):
         self.run(self.kube, "apply", "-n", self.namespace, "--server-side", "--field-manager=studio-release-lab",
                  *(["--dry-run=server"] if dry_run else []), "-f", "-", data=canonical(plan["configmaps"]).decode())
+
+    def deployed_revision(self):
+        release = json.loads(self.run(self.helm, "status", self.namespace, "-o", "json"))
+        if release["info"]["status"] != "deployed":
+            raise ValueError("Helm has not settled on a deployed revision")
+        return release["version"]
 
     def upgrade(self, values_file):
         self.run(self.helm, "upgrade", self.namespace, self.chart, "-f", str(values_file), *self.renderer,
@@ -461,6 +546,7 @@ class GkeTarget:
         if not mounted_matches(self.worker_python(MOUNTED_DIGESTS), expected):
             raise ValueError("Worker files do not match the approved Tag")
         self.verify_bindings()
+        self.verify_resource_secret(plan)
         binding = plan.get("resource_binding")
         if binding:
             actual = self.worker_python("import json, os; print(json.dumps(os.environ.get('LAB_FINERACT_URL')))")
@@ -477,15 +563,24 @@ def resume_verified(target, studio, plan, active_manifest, candidate, previous, 
             or objects(active_manifest) != objects(candidate)):
         raise ValueError("The verified target no longer matches the recorded release")
     target.verify(plan)
-    request_id = previous["release_request_id"]
+    request_id = previous.get("release_request_id")
     operation = previous["operation"]
-    path = f"requests/{request_id}/targets/{target.environment_id}/resume"
-    activation = {"operation": operation, "workflow_activation_sha256": previous["workflow_activation_sha256"]}
+    activation = {"operation": operation}
+    if workflow_activation := previous.get("workflow_activation_sha256"):
+        activation["workflow_activation_sha256"] = workflow_activation
     if states := previous.get("workflow_pause_states"):
         if target.studio_dag_pauses(states) != states:
             raise ValueError("The verified incoming pause states changed before activation could be reconciled")
         activation["workflow_pause_states"] = states
-    response = studio.call(path, activation, release_flow=True)
+    if (native := previous.get("native_boundary")) and not previous.get("native_restored"):
+        target.native_dag_control("restore", native, states=native["restore"])
+        previous = {**previous, "native_restored": True}
+        append_checkpoint(journal, previous)
+    if request_id:
+        path = f"requests/{request_id}/targets/{target.environment_id}/resume"
+        response = studio.call(path, activation, release_flow=True)
+    else:
+        response = studio.call(f"cutover/{target.stage}/resume", activation)
     if response["operation"] != operation or response["state"] != "open":
         raise ValueError("Unexpected Studio cutover operation state")
     result = {**previous, "state": "open"}
@@ -525,9 +620,12 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
             recoverable = previous.get("state") in {"acquiring", "held", "migrating", "migration-verified", "upgrading"}
             if previous.get("state") == "verified":
                 recoverable = previous.get("release_request_id") == release_request_id and bool(
-                    previous.get("workflow_activation_sha256")
+                    previous.get("workflow_activation_sha256") or previous.get("native_boundary")
                 )
-            if (not recoverable or not release_request_id or previous.get("release_request_id") != release_request_id
+            direct_resume = previous.get("state") == "verified" and bool(previous.get("native_boundary"))
+            if (not recoverable or previous.get("stage") != target.stage
+                    or (not release_request_id and not direct_resume)
+                    or previous.get("release_request_id") != release_request_id
                     or previous.get("deployment_mode", "manual") != deployment_mode):
                 raise ValueError("Reconcile the existing release journal before retrying")
         operation = queued_deployment["operation"] if queued_deployment else (
@@ -547,7 +645,7 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         }:
             raise ValueError("Studio returned a different environment binding")
         updated_values = {**values, **plan["values_overrides"]}
-        recovering_installed = bool(previous and previous["state"] == "upgrading")
+        recovering_upgrade = bool(previous and previous["state"] == "upgrading")
         if previous and previous["state"] in {"upgrading", "verified"}:
             # A lost resume response must reuse the generation already installed.
             updated_values["generation"] = previous.get("execution_generation", values["generation"])
@@ -560,13 +658,29 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         candidate = target.render(proposed)
         if previous and previous["state"] == "verified":
             return resume_verified(target, studio, plan, active_manifest, candidate, previous, journal)
-        if recovering_installed:
-            if objects(active_manifest) != objects(candidate):
-                raise ValueError("The target has not installed the planned release; reconcile Helm before retrying")
-        else:
+        candidate_objects = objects(candidate)
+        candidate_sha256 = digest(canonical([obj for _, obj in sorted(candidate_objects.items())]))
+        recovering_installed = recovering_upgrade and objects(active_manifest) == candidate_objects
+        upgrade_baseline = None
+        observed_revision = None
+        if recovering_upgrade:
+            upgrade_baseline = previous.get("helm_upgrade_baseline")
+            if upgrade_baseline:
+                observed_revision = target.deployed_revision()
+                if (observed_revision < upgrade_baseline["revision"]
+                        or candidate_sha256 != upgrade_baseline["candidate_sha256"]):
+                    raise ValueError("The Helm revision or candidate differs from the recorded upgrade")
+            if not recovering_installed and (
+                    not upgrade_baseline
+                    or upgrade_baseline["manifest_sha256"] != digest(active_manifest.encode())
+                    or upgrade_baseline["values_sha256"] != digest(canonical(values))):
+                raise ValueError("The target has not installed the planned release or returned to its original Helm baseline")
+        if not recovering_installed:
             expected_changes(active_manifest, candidate, values, plan)
             target.apply_maps(plan, dry_run=True)
         target.verify_bindings()
+        target.verify_resource_secret(plan)
+        target.verify_native_pools(plan)
         if not apply:
             return {"state": "validated", "release": plan["release"]}
 
@@ -579,13 +693,18 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         if resource_binding:
             receipt["resource_plan_id"] = resource_binding["id"]
             receipt["resource_config_revision"] = resource_binding["revision"]
-        if recovering_installed:
+        if recovering_upgrade:
             receipt["execution_generation"] = updated_values["generation"]
             receipt["migrations"] = previous.get("migrations", [])
+            if upgrade_baseline:
+                receipt["helm_upgrade_baseline"] = upgrade_baseline
         migrations = resource_binding.get("migrations", []) if resource_binding else []
         if previous:
-            if ((not migrations and not recovering_installed and previous["state"] != "acquiring"
-                    and deployment_mode != "automatic")
+            for name in ("native_boundary", "workflow_pauses"):
+                if name in previous:
+                    receipt[name] = previous[name]
+            if ((not migrations and not recovering_upgrade and previous["state"] != "acquiring"
+                    and deployment_mode != "automatic" and "native_boundary" not in previous)
                     or previous["release"] != receipt["release"]
                     or previous.get("resource_plan_id") != receipt.get("resource_plan_id")):
                 raise ValueError("The migration journal belongs to a different approved release")
@@ -621,7 +740,23 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         if resumed_state == "held":
             checkpoint("held")
         pause_attempted = bool(previous and "workflow_pauses" in previous)
+        native_pause_attempted = bool(previous and "native_boundary" in previous)
         try:
+            catalog_json = plan["configmaps"]["items"][0].get("data", {}).get("catalog.json")
+            incoming_catalog = json.loads(catalog_json) if catalog_json is not None else None
+            native = previous.get("native_boundary") if previous else None
+            if incoming_catalog is not None:
+                new_paths = publication_paths(incoming_catalog)
+                if native is None:
+                    old_paths = publication_paths(target.native_catalog())
+                    if old_paths or new_paths:
+                        native = {"old_paths": old_paths, "new_paths": new_paths}
+                        native["snapshot"] = target.native_dag_control("snapshot", native)
+                if native:
+                    if native["new_paths"] != new_paths:
+                        raise ValueError("The approved native publication no longer matches the pause journal")
+                    receipt["native_boundary"] = native
+                    checkpoint(resumed_state)
             retiring = held.get("retiring_workflow_jobs") or {}
             if retiring:
                 pauses = previous.get("workflow_pauses") if previous else None
@@ -632,32 +767,44 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
             deadline = time.monotonic() + timeout
             while True:
                 activity = target.airflow_state()
-                if set(activity["scheduled_soon"]) - retiring.keys():
+                controlled = retiring.keys() | (native["old_paths"].keys() if native else set())
+                if set(activity["scheduled_soon"]) - controlled:
                     raise ValueError("An Airflow schedule is due within the cutover window")
                 if not (activity["active_runs"] or activity["active_tasks"] or drain_pending(held)):
-                    if not retiring:
-                        break
                     # Pausing before this point prevents the scheduler from advancing old DagRuns.
-                    pause_attempted = True
-                    if target.studio_dag_pauses(retiring, dict.fromkeys(retiring, True), require_idle=True) is not None:
-                        break
+                    if native:
+                        native_pause_attempted = True
+                    if not native or target.native_dag_control("pause", native) is not None:
+                        if retiring:
+                            pause_attempted = True
+                        if not retiring or target.studio_dag_pauses(
+                            retiring, dict.fromkeys(retiring, True), require_idle=True
+                        ) is not None:
+                            break
                 if time.monotonic() >= deadline:
                     raise ValueError("Airflow or Studio still has in-flight work")
+                if release_request_id and held.get("automatic_workflow_stop") and held.get("pending_workflow_runs"):
+                    path = f"requests/{release_request_id}/targets/{target.environment_id}/stop-next-workflow"
+                    studio.call(path, {"operation": operation}, release_flow=True,
+                                timeout=min(250, max(1, deadline - time.monotonic())))
                 time.sleep(5)
                 held = gate("hold")
             if (target.manifest() != active_manifest or target.values() != values
                     or busy(target.airflow_state()) or drain_pending(gate("hold"))):
                 raise ValueError("Target changed during cutover preflight")
-            if migrations and recovering_installed:
+            if migrations and recovering_upgrade:
                 recorded = previous.get("migrations", [])
+                held = gate("hold")
                 if ([{field: item[field] for field in ("id", "definition_sha256")} for item in recorded] != migrations
+                        or any(item.get("state") not in {"applied", "already_applied"} for item in recorded)
                         or not held.get("migrations_verified")):
-                    raise ValueError("The installed release no longer matches its verified migrations")
+                    raise ValueError("The interrupted release no longer matches its verified migrations")
                 receipt["migrations"] = recorded
             elif migrations:
                 path = f"requests/{release_request_id}/targets/{target.environment_id}/migrate"
                 checkpoint("migrating")
-                response = studio.call(path, {"operation": operation}, release_flow=True)
+                # The target may compile several reviewed workflows after persisting the DDL receipts.
+                response = studio.call(path, {"operation": operation}, release_flow=True, timeout=600)
                 returned = response["migrations"]
                 if (response["operation"] != operation
                         or [{field: item[field] for field in ("id", "definition_sha256")} for item in returned] != migrations
@@ -669,26 +816,49 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
                     raise ValueError("Studio has not verified the target migrations")
             if not recovering_installed:
                 target.apply_maps(plan, dry_run=False)
+            target.verify_resource_secret(plan)
             if busy(target.airflow_state()) or drain_pending(gate("hold")):
                 raise ValueError("New work appeared before Helm activation")
         except Exception:
-            if not migrations and deployment_mode != "automatic":
+            if not migrations and not recovering_upgrade and deployment_mode != "automatic":
                 parameters = {"abort": True} if held.get("workflow_activation_sha256") else {}
-                gate("resume", **parameters)
                 if pause_attempted and "workflow_pauses" in receipt:
                     target.studio_dag_pauses(receipt["workflow_pauses"], receipt["workflow_pauses"])
+                if native_pause_attempted and receipt.get("native_boundary"):
+                    boundary = receipt["native_boundary"]
+                    target.native_dag_control("restore", boundary, states=boundary["snapshot"])
+                gate("resume", **parameters)
                 checkpoint("aborted-before-upgrade")
             raise
 
         # Unknown or failed cutover leaves the gate held for specific recovery.
         if not recovering_installed:
+            revision = target.deployed_revision()
+            if ((recovering_upgrade and revision != observed_revision)
+                    or target.manifest() != active_manifest or target.values() != values):
+                raise ValueError("Helm changed before activating the planned release")
             receipt["execution_generation"] = updated_values["generation"]
+            receipt["helm_upgrade_baseline"] = upgrade_baseline or {
+                "revision": revision,
+                "manifest_sha256": digest(active_manifest.encode()),
+                "values_sha256": digest(canonical(values)),
+                "candidate_sha256": candidate_sha256,
+            }
             checkpoint("upgrading")
             target.upgrade(proposed)
         live_manifest = target.manifest()
-        if objects(live_manifest) != objects(candidate):
+        if objects(live_manifest) != candidate_objects:
             raise ValueError("Live Helm release differs from its verified render")
         target.verify(plan)
+        if native:
+            provenance = candidate_provenance(incoming_catalog)
+            deadline = time.monotonic() + timeout
+            while not target.native_dag_control("verify", native, provenance=provenance):
+                if time.monotonic() >= deadline:
+                    raise ValueError("Airflow has not serialized the approved paused native DAGs")
+                time.sleep(5)
+            native["restore"] = {dag_id: native["snapshot"].get(dag_id, True)
+                                 for dag_id in native["new_paths"]}
         activation = held.get("workflow_activation_sha256")
         resume = {}
         if activation:
@@ -713,9 +883,28 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         receipt["execution_generation"] = updated_values["generation"]
         receipt["execution_manifest_sha256"] = digest(live_manifest.encode())
         checkpoint("verified")
+        if native:
+            target.native_dag_control("restore", native, states=native["restore"])
+            receipt["native_restored"] = True
+            checkpoint("verified")
         gate("resume", **resume)
         checkpoint("open")
         return receipt
+
+
+RECOVERABLE_CHECKPOINTS = {"held", "migrating", "migration-verified", "upgrading", "verified"}
+
+
+def submit_failure_report(studio, target, work, pending):
+    payload = json.loads(pending.read_text())
+    if payload.get("operation") != work["operation"]:
+        raise ValueError("The recovery report does not identify the original deployment")
+    path = f"requests/{work['request_id']}/targets/{target.environment_id}/deployment-failure"
+    result = studio.call(path, payload, release_flow=True)
+    if result.get("failure_id") != payload["failure_id"]:
+        raise ValueError("Studio did not acknowledge the original recovery report")
+    pending.unlink()
+    return {"state": "recovery_required", "operation": work["operation"], "failure_id": payload["failure_id"]}
 
 
 def deploy_next(target, studio, inputs, state_directory, timeout):
@@ -731,11 +920,32 @@ def deploy_next(target, studio, inputs, state_directory, timeout):
             return {"state": "waiting_for_approved_deployment"}
         if not all(receipt_id(work.get(field)) for field in ("request_id", "operation", "resource_plan_id")):
             raise ValueError("Studio did not return a valid automatic deployment identity")
-        return publish(
-            target, studio, (work["tag"], *inputs), state_directory / f"{work['operation']}.jsonl",
-            apply=True, timeout=timeout, release_request_id=work["request_id"], deployment_mode="automatic",
-            queued_deployment=work,
-        )
+        journal = state_directory / f"{work['operation']}.jsonl"
+        pending = state_directory / f"{work['operation']}.failure.json"
+        if work.get("recovery_reporting") and pending.exists():
+            return submit_failure_report(studio, target, work, pending)
+        try:
+            return publish(
+                target, studio, (work["tag"], *inputs), journal,
+                apply=True, timeout=timeout, release_request_id=work["request_id"], deployment_mode="automatic",
+                queued_deployment=work,
+            )
+        except (ValueError, OSError, KeyError):
+            if not work.get("recovery_reporting") or not journal.exists() or not journal.stat().st_size:
+                raise
+            checkpoint = json.loads(journal.read_text().splitlines()[-1])
+            if (checkpoint.get("state") not in RECOVERABLE_CHECKPOINTS
+                    or checkpoint.get("operation") != work["operation"]
+                    or checkpoint.get("release_request_id") != work["request_id"]):
+                raise
+            # Keep the report ID across transport failures, just as publication
+            # keeps the original operation and verification journal.
+            with TemporaryDirectory(dir=state_directory) as directory:
+                intent = Path(directory) / "failure.json"
+                append_checkpoint(intent, {"operation": work["operation"], "failure_id": str(uuid4()),
+                                           "checkpoint": checkpoint["state"]})
+                intent.replace(pending)
+            return submit_failure_report(studio, target, work, pending)
 
 
 def main():

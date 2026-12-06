@@ -32,14 +32,20 @@ class Studio:
             raise ValueError("Studio token file is empty")
         self.query = "?" + urlencode({"project_id": project})
 
-    def call(self, path, data=None, *, release_flow=False, mode=None):
+    def call(self, path, data=None, *, release_flow=False, mode=None, timeout=60):
         section = "release-flow" if release_flow else "native-release"
+        return self._call(f"{section}/{path}", data, mode=mode, timeout=timeout)
+
+    def environment_resources(self):
+        return self._call("environment-resources")
+
+    def _call(self, path, data=None, *, mode=None, timeout=60):
         query = self.query + ("&" + urlencode({"mode": mode}) if mode is not None else "")
-        req = Request(self.base + "/orchestration/" + section + "/" + path + query,
+        req = Request(self.base + "/orchestration/" + path + query,
                       data=json.dumps(data).encode() if data is not None else None,
                       headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"})
         try:
-            with self.opener.open(req, timeout=60) as response:
+            with self.opener.open(req, timeout=timeout) as response:
                 doc = json.loads(response.read())
         except HTTPError as error:
             raise ValueError(f"Studio rejected {path} (HTTP {error.code})") from None
@@ -100,6 +106,20 @@ def verified_dag_paths(manifest, dag_sources):
     return {paths[checksum]: dag for dag, checksum in dag_sources.items()}
 
 
+def approved_resources(client, plan):
+    if not plan or not plan["resources"].get("secrets"):
+        return None
+    rows = [row for row in client.environment_resources()["items"] if row["env_id"] == plan["env_id"]]
+    if len(rows) != 1:
+        raise ValueError("The approved environment configuration is unavailable")
+    row = rows[0]
+    raw = json.dumps(row["resources"], sort_keys=True, separators=(",", ":")).encode()
+    if (row["revision"] != plan["config_revision"]
+            or row["sha256"] != plan["config_sha256"] or digest(raw) != row["sha256"]):
+        raise ValueError("The approved environment configuration has changed")
+    return row["resources"]
+
+
 def prepare(client, stage, tag, manifest_path, configuration, policies, current_values, *, workflow=None,
             namespace=None, environment_id=None):
     target_env = environment_id if workflow and environment_id else client.call("targets").get(stage)
@@ -140,7 +160,8 @@ def prepare(client, stage, tag, manifest_path, configuration, policies, current_
             )
         verified["dags"] = result["dags"] if legacy else verified_dag_paths(package[0], proof["dag_source_sha256"])
         plan = build_bundle(stage, tag, manifest_path, configuration, verified, policies, current_values,
-                            resource_plan=resource_plan, studio_release=provenance, package=package, namespace=namespace)
+                            resource_plan=resource_plan, studio_release=provenance, package=package, namespace=namespace,
+                            target_resources=approved_resources(client, resource_plan))
         plan["deployment_mode"] = policy.get("deploy", "manual")
         plan["managed_workflows"] = bool(resource_plan["resources"].get("studio_workflows"))
         return plan
@@ -159,7 +180,8 @@ def prepare(client, stage, tag, manifest_path, configuration, policies, current_
     resource_plan = (
         client.call(f"resource-plan/{stage}", reference) if "studio/release-resources.json" in files else None
     )
-    return build_bundle(stage, tag, manifest_path, configuration, verified, policies, current_values, approved, resource_plan, namespace=namespace)
+    return build_bundle(stage, tag, manifest_path, configuration, verified, policies, current_values, approved,
+                        resource_plan, namespace=namespace, target_resources=approved_resources(client, resource_plan))
 
 
 if __name__ == "__main__":
