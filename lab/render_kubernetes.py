@@ -80,7 +80,6 @@ def resources(environment):
         policy_name = "dev-trial-fineract-read"
         if environment != "dev":
             policy_name = "release-lab-fineract-preflight"
-            probe_labels["statefulset.kubernetes.io/pod-name"] = "studio-execution-0"
         yield {
             "apiVersion": "networking.k8s.io/v1",
             "kind": "NetworkPolicy",
