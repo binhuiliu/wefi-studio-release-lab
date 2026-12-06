@@ -11,7 +11,7 @@ from uuid import uuid4
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
-from cutover import CLUSTER_UID, PROJECT, STAGES, GkeTarget, deploy_next, mounted_matches, objects, publish, retain_overlays
+from cutover import CLUSTER_UID, PROJECT, STAGES, GkeTarget, deploy_next, mounted_matches, objects, publish, resource_env, retain_overlays
 
 
 class TargetBindingTests(TestCase):
@@ -65,6 +65,29 @@ class NativePoolTests(TestCase):
             query.assert_called_once()
             self.assertFalse(query.call_args.kwargs)
             self.assertIn("required_pools = ['disabled', 'missing', 'ready']", query.call_args.args[0])
+
+
+class TargetSecretTests(TestCase):
+    def test_only_the_immutable_owned_secret_with_the_expected_key_is_accepted(self):
+        target = GkeTarget("uat", "kubeconfig", "helm", "chart")
+        uid = str(uuid4())
+        binding = {"configmap": "approved-resources", "credential": {
+            "name": "fineract-uat", "key": "auth-token", "uid": uid,
+        }}
+        plan = {"resource_binding": binding}
+        self.assertEqual(resource_env(binding)[1], {"name": "LAB_FINERACT_TOKEN", "valueFrom": {
+            "secretKeyRef": {"name": "fineract-uat", "key": "auth-token"},
+        }})
+        observed = f"{uid}|true|{PROJECT}|{STAGES['uat']}|fineract|true"
+        with patch.object(target, "run", return_value=observed) as run:
+            target.verify_resource_secret(plan)
+            self.assertEqual(run.call_args.args[1:6], ("get", "secret", "fineract-uat", "-n", target.namespace))
+            self.assertIn('if index .data "auth-token"', run.call_args.args[-1])
+            for invalid in (observed.replace(uid, str(uuid4())), observed.replace("|true|", "|false|", 1),
+                            observed.replace(STAGES["uat"], STAGES["prod"]), observed[:-4] + "false"):
+                run.return_value = invalid
+                with self.assertRaisesRegex(ValueError, "Secret version is unavailable"):
+                    target.verify_resource_secret(plan)
 
 
 class RuntimeOverlayTests(TestCase):

@@ -15,7 +15,7 @@ import zipfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
 from manifest import canonical, digest, manifest
 from target_bundle import build_bundle, prepare_resource_binding
-from studio_target import prepare
+from studio_target import approved_resources, prepare
 
 
 class TargetBundleTests(TestCase):
@@ -53,6 +53,33 @@ class TargetBundleTests(TestCase):
         binding = prepare_resource_binding("uat", source, verified, files, plan)
         self.assertEqual(binding["url"], endpoint)
         self.assertEqual(binding["revision"], plan["config_revision"])
+
+    def test_fineract_secret_comes_from_the_exact_approved_target_configuration(self):
+        source = {"tag": "release-first", "commit": "a" * 40, "manifest_sha256": "b" * 64}
+        service = {"url": "http://release-lab-fineract.studio-release-lab-uat.svc.cluster.local:8080",
+                   "credential": "fineract_auth"}
+        uid = str(uuid4())
+        resources = {"services": {"fineract_api": service}, "secrets": {"fineract_auth": {
+            "provider": "kubernetes", "name": "fineract-credential", "key": "token", "version": uid}}}
+        checksum = digest(json.dumps(resources, sort_keys=True, separators=(",", ":")).encode())
+        plan = {**source, "stage": "uat", "env_id": "842", "id": str(uuid4()),
+                "config_revision": str(uuid4()), "config_sha256": checksum, "resources": {
+                    "services": resources["services"],
+                    "secrets": {"fineract_auth": {"provider": "kubernetes", "configured": True}}}}
+        row = {"env_id": "842", "revision": plan["config_revision"], "sha256": checksum, "resources": resources}
+        studio = Mock()
+        studio.environment_resources.return_value = {"items": [{**row, "env_id": "843"}, row]}
+        resolved = approved_resources(studio, plan)
+        files = {"studio/release-resources.json": "c" * 64}
+        binding = prepare_resource_binding("uat", source, {"env_id": "842"}, files, plan, target_resources=resolved)
+        self.assertEqual(binding["credential"], {"name": "fineract-credential", "key": "token", "uid": uid})
+
+        row["revision"] = str(uuid4())
+        with self.assertRaisesRegex(ValueError, "configuration has changed"):
+            approved_resources(studio, plan)
+        resources["secrets"]["fineract_auth"]["version"] = "latest"
+        with self.assertRaisesRegex(ValueError, "immutable Kubernetes UID"):
+            prepare_resource_binding("uat", source, {"env_id": "842"}, files, plan, target_resources=resources)
 
     def test_managed_source_binding_requires_the_target_read_receipt(self):
         source = {"tag": "release-first", "commit": "a" * 40, "manifest_sha256": "b" * 64}

@@ -51,6 +51,18 @@ render and server-side ConfigMap dry run. The renderer retains the live DP
 Server image and Native Worker service bindings. Changes outside the intended
 publication fields stop the operation.
 
+For the rehearsal Fineract connection, create a target-local immutable
+Kubernetes Secret and label it with `studio-release-lab-project`,
+`studio-release-lab-environment` and `studio-release-lab-credential=fineract`.
+In Studio, bind the Fineract service to a Secret reference whose provider
+is `kubernetes`, key is the token data key, and version is the Kubernetes
+object UID. Preflight binds the exact environment configuration revision
+and checks ownership, UID, immutability and key presence. Kubernetes
+projects the token directly into the Native Worker. The publisher only
+records the reference, and confirms the worker can authenticate to the
+target mock before resuming dispatch. Rotate the credential by creating a
+new immutable Secret and approving the new environment configuration.
+
 For an independent Studio control plane, pass its `--project-id`, production
 `--environment-id`, and the release request ID created by the receiving Studio.
 Pass `--namespace` when the target runs in a separate rehearsal namespace.

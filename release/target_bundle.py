@@ -86,7 +86,25 @@ def execution_namespace(stage, namespace=None):
     return selected
 
 
-def prepare_resource_binding(stage, snapshot, verified, files, plan, *, managed=False, namespace=None):
+def fineract_secret_binding(service, secrets, target_resources):
+    credential = service.get("credential")
+    if not credential and not secrets:
+        return None
+    if (not credential or set(secrets) != {credential}
+            or secrets[credential] != {"provider": "kubernetes", "configured": True}
+            or not target_resources or service != target_resources["services"].get("fineract_api")):
+        raise ValueError("The release requires one approved Fineract Kubernetes Secret")
+    ref = target_resources["secrets"].get(credential, {})
+    if (set(ref) != {"provider", "name", "key", "version"} or ref["provider"] != "kubernetes"
+            or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", ref.get("name") or "")
+            or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", ref.get("key") or "")
+            or not receipt_id(ref.get("version"))):
+        raise ValueError("The Secret reference must specify its name, data key and immutable Kubernetes UID")
+    return {"name": ref["name"], "key": ref["key"], "uid": ref["version"]}
+
+
+def prepare_resource_binding(stage, snapshot, verified, files, plan, *, managed=False, namespace=None,
+                             target_resources=None):
     if "studio/release-resources.json" not in files:
         if plan is not None:
             raise ValueError("An undeclared release cannot use a resource plan")
@@ -99,11 +117,9 @@ def prepare_resource_binding(stage, snapshot, verified, files, plan, *, managed=
         raise ValueError("Resource plan does not match this target and immutable Tag")
     resources = plan["resources"]
     service = resources["services"].get("fineract_api")
-    if (not service or set(resources["services"]) != {"fineract_api"} or service.get("credential")
-            or any(resources.get(key) for key in (
-                "secrets", "execution_identity",
-            ))):
+    if not service or set(resources["services"]) != {"fineract_api"} or resources.get("execution_identity"):
         raise ValueError("The rehearsal target only supports the Fineract mock binding")
+    secret = fineract_secret_binding(service, resources.get("secrets", {}), target_resources)
     migrations = resources.get("sql_migrations", [])
     tables = resources.get("write_tables", {})
     connections = resources.get("connections", {})
@@ -142,16 +158,18 @@ def prepare_resource_binding(stage, snapshot, verified, files, plan, *, managed=
         raise ValueError("The rehearsal credential may only be sent to this environment's mock service")
     return {"id": plan["id"], "revision": plan["config_revision"], "sha256": plan["config_sha256"],
             "url": service["url"], "read_checks": read_checks,
+            **({"credential": secret} if secret else {}),
             "migrations": [{"id": row["id"], "definition_sha256": row["definition_sha256"]} for row in migrations]}
 
 
 def build_bundle(stage, tag, manifest_path, config_path, verified, policies, current_values,
-                 promotion=None, resource_plan=None, studio_release=None, package=None, *, namespace=None):
+                 promotion=None, resource_plan=None, studio_release=None, package=None, *, namespace=None,
+                 target_resources=None):
     namespace = execution_namespace(stage, namespace)
     snapshot, files = read_snapshot(stage, tag, manifest_path, config_path, verified, promotion, studio_release,
                                     package, namespace=namespace)
     binding = prepare_resource_binding(stage, snapshot, verified, files, resource_plan,
-                                       managed=studio_release is not None, namespace=namespace)
+                                       managed=studio_release is not None, namespace=namespace, target_resources=target_resources)
     existing = current_values.get("orchestration") or {}
     if not existing.get("enabled") or not existing.get("settingsSecret") or not existing.get("nativeClientSecret"):
         raise ValueError("Prepare the isolated target's native execution runtime first")
