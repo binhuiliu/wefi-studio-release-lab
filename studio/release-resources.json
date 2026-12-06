@@ -1,6 +1,6 @@
 {
   "connections": [],
-  "dbt_profiles": ["release_models", "release_spark_models"],
+  "dbt_profiles": ["release_models", "release_spark_models", "release_mysql_fixture"],
   "default_tables": {
     "mysql.customer": {
       "connection": "mysql_customer_source",
@@ -41,7 +41,7 @@
   },
   "execution_identity": false,
   "format": 1,
-  "read_tables": ["ads.spark_release_catalog_probe", "ods.release_input", "ods.release_customer", "mysql.customer", "ods.lab_mysql_customer"],
+  "read_tables": ["ads.spark_release_catalog_probe", "ods.release_input", "ods.release_customer", "mysql.customer", "ods.lab_mysql_customer", "mysql_dbt_fixture.input"],
   "secrets": [],
   "services": [
     "fineract_api"
@@ -319,6 +319,7 @@
     "ods.lab_batch_ingestion",
     "ods.lab_git_review_customer",
     "ods.release_customer",
-    "ads.spark_release_catalog_probe"
+    "ads.spark_release_catalog_probe",
+    "ads.lab_mysql_dbt_model"
   ]
 }
