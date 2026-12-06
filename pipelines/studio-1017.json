@@ -1,0 +1,14 @@
+{
+  "format": 1,
+  "kind": "data_model_pipeline",
+  "asset_id": "studio-1017",
+  "name": "Release Lab PostgreSQL dbt recovery",
+  "dbt_profile": "release_models",
+  "models": ["lab_dbt_retry_commit_probe"],
+  "schedule": {
+    "name": "dbt recovery rehearsal",
+    "timezone": "UTC",
+    "retries": 1,
+    "retry_delay_seconds": 30
+  }
+}
