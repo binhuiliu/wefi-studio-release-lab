@@ -75,19 +75,21 @@ def resources(environment):
                 "egress": [],
             },
         }
-    if environment == "dev":
+    if environment in {"dev", "sit", "uat", "prod"}:
+        probe_labels = {"app.kubernetes.io/name": "studio-execution", "app.kubernetes.io/instance": namespace}
+        policy_name = "dev-trial-fineract-read"
+        if environment != "dev":
+            policy_name = "release-lab-fineract-preflight"
+            probe_labels["statefulset.kubernetes.io/pod-name"] = "studio-execution-0"
         yield {
             "apiVersion": "networking.k8s.io/v1",
             "kind": "NetworkPolicy",
-            "metadata": {"name": "dev-trial-fineract-read", "namespace": namespace},
+            "metadata": {"name": policy_name, "namespace": namespace},
             "spec": {
                 "podSelector": {"matchLabels": {"app": "release-lab-fineract"}},
                 "policyTypes": ["Ingress"],
                 "ingress": [{
-                    "from": [{"podSelector": {"matchLabels": {
-                        "app.kubernetes.io/name": "studio-execution",
-                        "app.kubernetes.io/instance": namespace,
-                    }}}],
+                    "from": [{"podSelector": {"matchLabels": probe_labels}}],
                     "ports": [{"protocol": "TCP", "port": 8080}],
                 }],
             },
