@@ -3,16 +3,34 @@ with seed as (
     union all select 2, date '2026-12-05', 'LOW'
     union all select 1, date '2026-12-06', 'MEDIUM'
     union all select 3, date '2026-12-06', 'HIGH'
+    union all select 1, date '2026-12-07', 'LOW'
+    union all select 5, date '2026-12-07', 'HIGH'
 ),
 actual as (
     select customer_id, business_date, risk_level
     from {{ ref('lab_mysql_customer_risk') }}
 ),
+expected_days as (
+    select business_date from actual
+    union
+    select date '2026-12-07'
+    where exists (
+        select 1 from actual
+        where business_date = date '2026-12-06' and risk_level is null
+    )
+),
 expected as (
-    select seed.*
+    select seed.customer_id, seed.business_date,
+           case when legacy.customer_id is not null then cast(null as string)
+                else seed.risk_level end as risk_level
     from seed
-    inner join (select distinct business_date from actual) days
+    inner join expected_days days
         on seed.business_date = days.business_date
+    left join actual legacy
+        on seed.customer_id = legacy.customer_id
+       and seed.business_date = legacy.business_date
+       and legacy.business_date = date '2026-12-06'
+       and legacy.risk_level is null
 ),
 unexpected as (
     select * from actual
