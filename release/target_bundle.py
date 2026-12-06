@@ -140,9 +140,9 @@ def prepare_resource_binding(stage, snapshot, verified, files, plan, *, managed=
                         ) for name, status in read_checks.items())):
         raise ValueError("Rehearsal source tables require a verified read check in the approved target")
     migration_targets = {row["logical_target"] for row in migrations}
-    if migrations and (not managed or any(row.get("dialect") != "postgres" for row in migrations)
+    if migrations and (not managed or any(row.get("dialect") not in {"postgres", "spark"} for row in migrations)
                        or not migration_targets <= tables.keys()):
-        raise ValueError("Rehearsal migrations require an approved managed PostgreSQL target")
+        raise ValueError("Rehearsal migrations require an approved managed PostgreSQL or Spark/Iceberg target")
     model_outputs = {
         name for workflow in resources.get("studio_workflows", []) if (project := workflow.get("dbt_project"))
         for name, table in project.get("write_tables", {}).items()

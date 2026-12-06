@@ -803,7 +803,8 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
             elif migrations:
                 path = f"requests/{release_request_id}/targets/{target.environment_id}/migrate"
                 checkpoint("migrating")
-                response = studio.call(path, {"operation": operation}, release_flow=True)
+                # The target may compile several reviewed workflows after persisting the DDL receipts.
+                response = studio.call(path, {"operation": operation}, release_flow=True, timeout=600)
                 returned = response["migrations"]
                 if (response["operation"] != operation
                         or [{field: item[field] for field in ("id", "definition_sha256")} for item in returned] != migrations
