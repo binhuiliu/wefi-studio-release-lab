@@ -1,6 +1,9 @@
 {
   "connections": [],
-  "dbt_profiles": ["release_models", "release_spark_models"],
+  "dbt_profiles": [
+    "release_models",
+    "release_spark_models"
+  ],
   "default_tables": {
     "ods.lab_batch_ingestion": {
       "connection": "rehearsal_db",
@@ -25,7 +28,10 @@
   },
   "execution_identity": false,
   "format": 1,
-  "read_tables": ["ods.release_input", "ods.release_customer"],
+  "read_tables": [
+    "ods.release_input",
+    "ods.release_customer"
+  ],
   "secrets": [],
   "services": [
     "fineract_api"
@@ -160,11 +166,55 @@
       "file": "studio/migrations/lab_git_review_customer.sql",
       "risk": "standard",
       "target": "ods.lab_git_review_customer"
+    },
+    "lab_add_recovery_marker": {
+      "after": [
+        {
+          "name": "customer_id",
+          "nullable": false,
+          "type": "BIGINT"
+        },
+        {
+          "name": "review_marker",
+          "nullable": true,
+          "type": "BIGINT"
+        },
+        {
+          "name": "recovery_marker",
+          "nullable": true,
+          "type": "BIGINT"
+        }
+      ],
+      "before": [
+        {
+          "name": "customer_id",
+          "nullable": false,
+          "type": "BIGINT"
+        },
+        {
+          "name": "review_marker",
+          "nullable": true,
+          "type": "BIGINT"
+        }
+      ],
+      "depends_on": [
+        "lab_add_combined_review_marker"
+      ],
+      "file": "studio/migrations/lab_add_recovery_marker.sql",
+      "risk": "standard",
+      "target": "ods.lab_git_review_customer"
     }
   },
   "variables": {
-    "release_label": {"type": "string", "required": true},
-    "lab_customer_sample_limit": {"type": "integer", "default": 2, "runtime_override": true}
+    "release_label": {
+      "type": "string",
+      "required": true
+    },
+    "lab_customer_sample_limit": {
+      "type": "integer",
+      "default": 2,
+      "runtime_override": true
+    }
   },
   "write_tables": [
     "ods.lab_batch_ingestion",
