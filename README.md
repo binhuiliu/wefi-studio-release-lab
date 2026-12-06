@@ -64,10 +64,16 @@ Run `python release/cutover.py uat --help` for the required inputs. Preview the
 release first. When the target has no direct manual runs being submitted,
 repeat with `--apply --journal <new-local-file>`. Studio holds new native
 dispatches while earlier dispatches reconcile. Airflow checks active runs,
-active task instances and schedules due during the cutover window. The tool
-installs the immutable ConfigMaps, checks the live Helm manifest, and verifies
-the mounted catalog and source bytes in both Scheduler and Worker. Studio
-resumes after those checks and the read-only mock connectivity checks pass.
+active task instances and schedules due during the cutover window. After
+in-flight work drains, the runner pauses native DAGs owned by the installed
+catalog and stages new DAGs as paused before Scheduler can discover them.
+An unrelated schedule due during this window still blocks the release.
+The runner installs the immutable ConfigMaps, checks the live Helm manifest,
+and verifies the catalog and source bytes in Scheduler and Worker plus the
+approved release recorded in each serialized native DAG. It then restores
+prior pause states for retained DAGs, keeps retired DAGs paused, and leaves
+new DAGs paused for explicit activation. Studio resumes after the verification
+and read-only mock connectivity checks pass.
 Activate and manually trigger the first PROD rehearsal separately.
 
 For a managed intermediate environment, pass its local namespace name and
