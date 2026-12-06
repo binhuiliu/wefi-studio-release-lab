@@ -481,6 +481,12 @@ class GkeTarget:
         self.run(self.kube, "apply", "-n", self.namespace, "--server-side", "--field-manager=studio-release-lab",
                  *(["--dry-run=server"] if dry_run else []), "-f", "-", data=canonical(plan["configmaps"]).decode())
 
+    def deployed_revision(self):
+        release = json.loads(self.run(self.helm, "status", self.namespace, "-o", "json"))
+        if release["info"]["status"] != "deployed":
+            raise ValueError("Helm has not settled on a deployed revision")
+        return release["version"]
+
     def upgrade(self, values_file):
         self.run(self.helm, "upgrade", self.namespace, self.chart, "-f", str(values_file), *self.renderer,
                  "--atomic", "--wait", "--wait-for-jobs", "--timeout", "10m", timeout=1230)
@@ -582,7 +588,7 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         }:
             raise ValueError("Studio returned a different environment binding")
         updated_values = {**values, **plan["values_overrides"]}
-        recovering_installed = bool(previous and previous["state"] == "upgrading")
+        recovering_upgrade = bool(previous and previous["state"] == "upgrading")
         if previous and previous["state"] in {"upgrading", "verified"}:
             # A lost resume response must reuse the generation already installed.
             updated_values["generation"] = previous.get("execution_generation", values["generation"])
@@ -595,10 +601,24 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         candidate = target.render(proposed)
         if previous and previous["state"] == "verified":
             return resume_verified(target, studio, plan, active_manifest, candidate, previous, journal)
-        if recovering_installed:
-            if objects(active_manifest) != objects(candidate):
-                raise ValueError("The target has not installed the planned release; reconcile Helm before retrying")
-        else:
+        candidate_objects = objects(candidate)
+        candidate_sha256 = digest(canonical([obj for _, obj in sorted(candidate_objects.items())]))
+        recovering_installed = recovering_upgrade and objects(active_manifest) == candidate_objects
+        upgrade_baseline = None
+        observed_revision = None
+        if recovering_upgrade:
+            upgrade_baseline = previous.get("helm_upgrade_baseline")
+            if upgrade_baseline:
+                observed_revision = target.deployed_revision()
+                if (observed_revision < upgrade_baseline["revision"]
+                        or candidate_sha256 != upgrade_baseline["candidate_sha256"]):
+                    raise ValueError("The Helm revision or candidate differs from the recorded upgrade")
+            if not recovering_installed and (
+                    not upgrade_baseline
+                    or upgrade_baseline["manifest_sha256"] != digest(active_manifest.encode())
+                    or upgrade_baseline["values_sha256"] != digest(canonical(values))):
+                raise ValueError("The target has not installed the planned release or returned to its original Helm baseline")
+        if not recovering_installed:
             expected_changes(active_manifest, candidate, values, plan)
             target.apply_maps(plan, dry_run=True)
         target.verify_bindings()
@@ -615,12 +635,14 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
         if resource_binding:
             receipt["resource_plan_id"] = resource_binding["id"]
             receipt["resource_config_revision"] = resource_binding["revision"]
-        if recovering_installed:
+        if recovering_upgrade:
             receipt["execution_generation"] = updated_values["generation"]
             receipt["migrations"] = previous.get("migrations", [])
+            if upgrade_baseline:
+                receipt["helm_upgrade_baseline"] = upgrade_baseline
         migrations = resource_binding.get("migrations", []) if resource_binding else []
         if previous:
-            if ((not migrations and not recovering_installed and previous["state"] != "acquiring"
+            if ((not migrations and not recovering_upgrade and previous["state"] != "acquiring"
                     and deployment_mode != "automatic")
                     or previous["release"] != receipt["release"]
                     or previous.get("resource_plan_id") != receipt.get("resource_plan_id")):
@@ -684,11 +706,13 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
             if (target.manifest() != active_manifest or target.values() != values
                     or busy(target.airflow_state()) or drain_pending(gate("hold"))):
                 raise ValueError("Target changed during cutover preflight")
-            if migrations and recovering_installed:
+            if migrations and recovering_upgrade:
                 recorded = previous.get("migrations", [])
+                held = gate("hold")
                 if ([{field: item[field] for field in ("id", "definition_sha256")} for item in recorded] != migrations
+                        or any(item.get("state") not in {"applied", "already_applied"} for item in recorded)
                         or not held.get("migrations_verified")):
-                    raise ValueError("The installed release no longer matches its verified migrations")
+                    raise ValueError("The interrupted release no longer matches its verified migrations")
                 receipt["migrations"] = recorded
             elif migrations:
                 path = f"requests/{release_request_id}/targets/{target.environment_id}/migrate"
@@ -708,7 +732,7 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
             if busy(target.airflow_state()) or drain_pending(gate("hold")):
                 raise ValueError("New work appeared before Helm activation")
         except Exception:
-            if not migrations and deployment_mode != "automatic":
+            if not migrations and not recovering_upgrade and deployment_mode != "automatic":
                 parameters = {"abort": True} if held.get("workflow_activation_sha256") else {}
                 gate("resume", **parameters)
                 if pause_attempted and "workflow_pauses" in receipt:
@@ -718,11 +742,21 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
 
         # Unknown or failed cutover leaves the gate held for specific recovery.
         if not recovering_installed:
+            revision = target.deployed_revision()
+            if ((recovering_upgrade and revision != observed_revision)
+                    or target.manifest() != active_manifest or target.values() != values):
+                raise ValueError("Helm changed before activating the planned release")
             receipt["execution_generation"] = updated_values["generation"]
+            receipt["helm_upgrade_baseline"] = upgrade_baseline or {
+                "revision": revision,
+                "manifest_sha256": digest(active_manifest.encode()),
+                "values_sha256": digest(canonical(values)),
+                "candidate_sha256": candidate_sha256,
+            }
             checkpoint("upgrading")
             target.upgrade(proposed)
         live_manifest = target.manifest()
-        if objects(live_manifest) != objects(candidate):
+        if objects(live_manifest) != candidate_objects:
             raise ValueError("Live Helm release differs from its verified render")
         target.verify(plan)
         activation = held.get("workflow_activation_sha256")

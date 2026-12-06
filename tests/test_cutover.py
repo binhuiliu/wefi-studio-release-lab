@@ -155,8 +155,9 @@ class CutoverTests(TestCase):
 
     def setUp(self):
         self.target = Mock(stage="uat", environment_id=STAGES["uat"])
-        self.target.manifest.side_effect = ["baseline", "baseline", "candidate"]
+        self.target.manifest.side_effect = ["baseline", "baseline", "baseline", "candidate"]
         self.target.values.return_value = {"generation": 3}
+        self.target.deployed_revision.return_value = 9
         self.target.render.side_effect = ["baseline", "candidate"]
         self.target.airflow_state.return_value = {
             "active_runs": 0, "active_tasks": 0, "scheduled_soon": [],
@@ -171,7 +172,7 @@ class CutoverTests(TestCase):
         }
         self.journal = Path(self.enterContext(TemporaryDirectory())) / "journal"
         self.enterContext(patch("cutover.prepare", return_value=self.plan))
-        self.enterContext(patch("cutover.objects", side_effect=lambda raw: raw))
+        self.enterContext(patch("cutover.objects", side_effect=lambda raw: {("fixture", "release"): {"manifest": raw}}))
         self.enterContext(patch("cutover.expected_changes"))
 
     def states(self):
@@ -317,7 +318,7 @@ class CutoverTests(TestCase):
         self.target.values.return_value = {"generation": 4}
         self.target.manifest.side_effect = ["candidate", "candidate", "candidate"]
         self.target.render.side_effect = ["candidate", "unrelated"]
-        with self.assertRaisesRegex(ValueError, "has not installed the planned release"):
+        with self.assertRaisesRegex(ValueError, "candidate differs from the recorded upgrade"):
             publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
         self.target.manifest.side_effect = ["candidate", "candidate", "candidate"]
         self.target.render.side_effect = ["candidate", "candidate"]
@@ -326,6 +327,55 @@ class CutoverTests(TestCase):
         self.assertEqual(result["state"], "open")
         self.target.upgrade.assert_called_once()
         self.assertEqual(self.target.apply_maps.call_count, 2)
+
+    def test_resume_after_helm_rollback_reuses_verified_migration_and_operation(self):
+        migration = {"id": "create_customer", "definition_sha256": "a" * 64}
+        self.plan.update(deployment_mode="automatic",
+                         resource_binding={"id": "plan", "revision": "config", "migrations": [migration]})
+        work = {"operation": str(uuid4()), "resource_plan_id": "plan"}
+        self.target.upgrade.side_effect = [ValueError("Atomic upgrade rolled back"), None]
+        migrations = []
+
+        def respond(path, data, **_):
+            if path.endswith("/migrate"):
+                migrations.append(data["operation"])
+                return {**data, "migrations": [{**migration, "state": "applied"}]}
+            return {**data, "state": "open" if path.endswith("/resume") else "held",
+                    "pending_dispatches": 0, "migrations_verified": bool(migrations)}
+
+        self.studio.call.side_effect = respond
+        options = {"apply": True, "timeout": 0, "release_request_id": "request",
+                   "deployment_mode": "automatic", "queued_deployment": work}
+        with self.assertRaisesRegex(ValueError, "Atomic upgrade rolled back"):
+            publish(self.target, self.studio, (), self.journal, **options)
+        self.assertEqual(self.states()[-1], "upgrading")
+        self.assertFalse(any(call.args[0].endswith("/resume") for call in self.studio.call.call_args_list))
+
+        self.target.deployed_revision.side_effect = ValueError("Helm has not settled")
+        self.target.manifest.side_effect = ["baseline"]
+        self.target.render.side_effect = ["baseline", "candidate"]
+        with self.assertRaisesRegex(ValueError, "has not settled"):
+            publish(self.target, self.studio, (), self.journal, **options)
+
+        self.target.deployed_revision.side_effect = None
+        self.target.deployed_revision.return_value = 11
+        self.target.values.return_value = {"generation": 3, "unexpected_setting": True}
+        self.target.manifest.side_effect = ["baseline"]
+        self.target.render.side_effect = ["baseline", "candidate"]
+        with self.assertRaisesRegex(ValueError, "original Helm baseline"):
+            publish(self.target, self.studio, (), self.journal, **options)
+        self.target.upgrade.assert_called_once()
+
+        self.target.values.return_value = {"generation": 3}
+        self.target.manifest.side_effect = ["baseline", "baseline", "baseline", "candidate"]
+        self.target.render.side_effect = ["baseline", "candidate"]
+        result = publish(self.target, self.studio, (), self.journal, **options)
+        self.assertEqual(result["state"], "open")
+        self.assertEqual(result["operation"], work["operation"])
+        self.assertEqual(result["execution_generation"], 4)
+        self.assertEqual(result["migrations"], [{**migration, "state": "applied"}])
+        self.assertEqual(migrations, [work["operation"]])
+        self.assertEqual(self.target.upgrade.call_count, 2)
 
     def test_resume_pins_the_airflow_job_switch_after_target_readback(self):
         self.plan["resource_binding"] = {"id": "plan", "revision": "config"}
@@ -457,12 +507,12 @@ class CutoverTests(TestCase):
             publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
         self.assertEqual(self.states(), ["acquiring"])
         self.target.upgrade.assert_not_called()
-        self.target.manifest.side_effect = ["baseline", "baseline", "candidate"]
+        self.target.manifest.side_effect = ["baseline", "baseline", "baseline", "candidate"]
         self.target.render.side_effect = ["baseline", "candidate"]
         with self.assertRaisesRegex(ValueError, "Reconcile the existing release journal"):
             publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="other")
         self.assertEqual(len(submitted), 1)
-        self.target.manifest.side_effect = ["baseline", "baseline", "candidate"]
+        self.target.manifest.side_effect = ["baseline", "baseline", "baseline", "candidate"]
         self.target.render.side_effect = ["baseline", "candidate"]
         result = publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
         self.assertEqual(self.states(), ["acquiring", "held", "upgrading", "verified", "open"])
@@ -557,7 +607,7 @@ class CutoverTests(TestCase):
             publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
         self.assertEqual(self.states()[-1], "migrating")
         self.target.upgrade.assert_not_called()
-        self.target.manifest.side_effect = ["baseline", "baseline", "candidate"]
+        self.target.manifest.side_effect = ["baseline", "baseline", "baseline", "candidate"]
         self.target.render.side_effect = ["baseline", "candidate"]
         publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
         self.assertEqual(attempts, [attempts[0], attempts[0]])
@@ -583,7 +633,7 @@ class CutoverTests(TestCase):
         self.assertEqual(held["state"], "held")
         self.target.airflow_state.side_effect = None
         self.target.airflow_state.return_value = active
-        self.target.manifest.side_effect = ["baseline", "baseline", "candidate"]
+        self.target.manifest.side_effect = ["baseline", "baseline", "baseline", "candidate"]
         self.target.render.side_effect = ["baseline", "candidate"]
         result = publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
         self.assertEqual(result["operation"], held["operation"])
