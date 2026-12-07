@@ -1,4 +1,4 @@
-"""Read the expected scheduled Airflow window and, on success, verify the actual UAT rows."""
+"""Read the expected Airflow window and, on success, verify the actual UAT rows."""
 import argparse
 from datetime import datetime, timedelta
 import json
@@ -15,7 +15,8 @@ parser.add_argument("--chart", required=True, type=Path)
 parser.add_argument("--schedule", required=True, type=Path, help="Recorded release Tag, operation and deployed jobs")
 parser.add_argument("--window-start", required=True, type=datetime.fromisoformat, help="Logical interval start with UTC offset")
 parser.add_argument("--expected", required=True, type=Path, help="Expected risk column and complete ODS/ADS rows as JSON")
-parser.add_argument("--receipt", type=Path, help="Write the proof only when both scheduled DAGs and tables pass")
+parser.add_argument("--manual-run-id", help="Exact Airflow Run ID used by both DAGs for an early manual run")
+parser.add_argument("--receipt", type=Path, help="Write the proof only when both DAGs and tables pass")
 args = parser.parse_args()
 start = args.window_start
 if start.utcoffset() != timedelta(0):
@@ -53,7 +54,9 @@ SELECT json_object_agg(selected.asset, json_build_object(
              'tasks',(SELECT json_object_agg(task_id,json_build_object(
                                'state',state,'start',start_date,'end',end_date))
                       FROM task_instance WHERE dag_id=r.dag_id AND run_id=r.run_id)))
-           FROM dag_run r WHERE r.dag_id=dag.dag_id AND r.run_type='scheduled'
+           FROM dag_run r WHERE r.dag_id=dag.dag_id
+                      AND ((:'manual_run_id' = '' AND r.run_type = 'scheduled')
+                           OR (r.run_type = 'manual' AND r.run_id = :'manual_run_id'))
                       AND r.execution_date=CAST(:'window_start' AS timestamptz)), '[]'::json)))
 FROM selected JOIN dag ON dag.dag_id=selected.job_id;
 ROLLBACK;
@@ -63,7 +66,8 @@ output = target.run(target.kube,"-n",target.namespace,"exec","-i","release-lab-a
                     'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -X -v ON_ERROR_STOP=1 '
                     '-Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB" "$@"',
                     "read-airflow","-v",f"sync={jobs['studio-1018']}","-v",f"dbt={jobs['studio-1019']}",
-                    "-v",f"window_start={start.isoformat()}",data=query,timeout=90)
+                    "-v", f"window_start={start.isoformat()}",
+                    "-v", f"manual_run_id={args.manual_run_id or ''}", data=query, timeout=90)
 airflow = json.loads(output)
 assert set(airflow) == set(jobs)
 assert set(airflow["studio-1018"]["definition"]) == {"customer_sync"}
