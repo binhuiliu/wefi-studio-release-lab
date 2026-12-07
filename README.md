@@ -177,3 +177,20 @@ Studio 环境把 `mysql_customer_source` 绑定到该环境独立的只读 MySQL
 从空表验证时，可显式运行 2026-12-05 和 2026-12-06 两个区间，再重跑 12 月 5 日。
 ODS 和风险模型应各保留四条记录。客户 1 在两个业务日分别为 `HIGH` 和 `MEDIUM`，
 12 月 4 日的边界样本不应进入目标表。
+
+已部署 UAT 候选可使用同一条命令核对自然批次与实际结果。调度文件保存部署读回的
+`tag`、`operation` 和 `jobs`，其中 `jobs` 以 `studio-1018`、`studio-1019` 为键，
+值为两个已部署的 Airflow DAG ID。预期文件的 `risk_column` 为布尔值，
+`tables` 以 `lab_mysql_customer` 和 `lab_mysql_customer_risk` 为键，分别列出按
+业务日和客户 ID 排序的完整预期行，每行包含客户 ID、业务日和风险级别。
+
+```sh
+python release/verify_mysql_customer_window.py \
+  --kubeconfig "$LAB_UAT_KUBECONFIG" --helm "$LAB_HELM" --chart "$LAB_EXECUTION_CHART" \
+  --schedule "$LAB_UAT_SCHEDULE" --expected "$LAB_UAT_EXPECTED_ROWS" \
+  --window-start 2026-12-07T03:00:00+00:00 --receipt "$LAB_UAT_RECEIPT"
+```
+
+`--window-start` 指 Airflow 逻辑区间开始时间。示例的自然批次将在次日 03:00 UTC
+触发。退出码 2 表示仍等待该区间的批次或终态，退出码 1 表示批次失败或验证错误。
+成功时写出包含原操作、两个 DagRun 和两表结果的 JSON 回执。检查过程只读取数据。
