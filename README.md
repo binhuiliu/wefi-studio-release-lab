@@ -194,6 +194,7 @@ python release/verify_mysql_customer_window.py \
 `--window-start` 指 Airflow 逻辑区间开始时间。示例的自然批次将在次日 03:00 UTC
 触发。退出码 2 表示仍等待该区间的批次或终态，退出码 1 表示批次失败或验证错误。
 成功时写出包含原操作、两个 DagRun 和两表结果的 JSON 回执。检查过程只读取数据。
+若已按相同逻辑区间提前执行，可加 `--manual-run-id` 并传入两条 DAG 共用的实际 Run ID。
 
 ### 发布审批演练
 
