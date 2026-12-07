@@ -511,10 +511,12 @@ class CutoverTests(TestCase):
         self.plan["resource_binding"] = {"id": "plan", "revision": "config"}
         proof = "a" * 64
         resumptions = []
+        resume_timeouts = []
 
-        def respond(path, data, **_):
+        def respond(path, data, **options):
             if path.endswith("/resume"):
                 resumptions.append(data.copy())
+                resume_timeouts.append(options.get("timeout"))
                 if len(resumptions) == 1:
                     raise TimeoutError("Response lost after activation")
                 return {**data, "state": "open"}
@@ -540,6 +542,7 @@ class CutoverTests(TestCase):
         )
         result = publish(self.target, self.studio, (), self.journal, apply=True, timeout=0, release_request_id="request")
         self.assertEqual(resumptions, [{"operation": result["operation"], "workflow_activation_sha256": proof}] * 2)
+        self.assertEqual(resume_timeouts, [200, 200])
         self.target.upgrade.assert_called_once()
         self.target.align_studio_dags.assert_called_once()
         self.assertEqual(self.states()[-1], "open")

@@ -23,6 +23,8 @@ from target_bundle import execution_namespace, receipt_id
 CONTEXT = "gke_crested-mercury-472306-u9_us-central1_wefi-autopilot-20261020"
 CLUSTER_UID = "dad6c471-ee5f-45ea-93df-4ba90c1dd99f"
 PROJECT = 572532503192236032
+# Managed resume reads back each incoming workflow's activation before opening admission.
+MANAGED_RESUME_TIMEOUT = 200
 STAGES = {"uat": "572537019553366016", "prod": "572537034736746496"}
 WORKLOADS = ("statefulset/studio-execution", "statefulset/studio-execution-native-worker",
              "deployment/studio-execution-native-webserver")
@@ -578,7 +580,7 @@ def resume_verified(target, studio, plan, active_manifest, candidate, previous, 
         append_checkpoint(journal, previous)
     if request_id:
         path = f"requests/{request_id}/targets/{target.environment_id}/resume"
-        response = studio.call(path, activation, release_flow=True)
+        response = studio.call(path, activation, release_flow=True, timeout=MANAGED_RESUME_TIMEOUT)
     else:
         response = studio.call(f"cutover/{target.stage}/resume", activation)
     if response["operation"] != operation or response["state"] != "open":
@@ -726,6 +728,8 @@ def publish(target, studio, inputs, journal, *, apply, timeout, release_request_
             if release_request_id:
                 path = f"requests/{release_request_id}/targets/{target.environment_id}/{action}"
                 mode = {"mode": deployment_mode} if action == "hold" and deployment_mode != "manual" else {}
+                if action == "resume":
+                    mode["timeout"] = MANAGED_RESUME_TIMEOUT
                 response = studio.call(path, body, release_flow=True, **mode)
             else:
                 response = studio.call(f"cutover/{target.stage}/{action}", body)
