@@ -12,7 +12,7 @@ from manifest import ENVIRONMENT_NAME, canonical, digest, git, preflight, snapsh
 
 DIGEST = re.compile(r"[a-f0-9]{64}")
 DAG_ID = re.compile(r"native\.[A-Za-z0-9_.-]{1,200}")
-SOURCE_PATH = re.compile(r"airflow/dags/([A-Za-z0-9_-]+\.py)")
+SOURCE_PATH = re.compile(r"airflow/dags/((?:[A-Za-z0-9_一-鿿-]{1,40}/){0,8}[A-Za-z0-9_-]{1,125}\.py)")
 ROLE = re.compile(r"Native_[A-Za-z0-9_-]+")
 POOL = re.compile(r"native_[A-Za-z0-9_-]+")
 
@@ -202,9 +202,13 @@ def build_bundle(stage, tag, manifest_path, config_path, verified, policies, cur
     sources, catalog = {}, {}
     for path, dag_id in sorted(dags.items()):
         match = SOURCE_PATH.fullmatch(path)
-        if not match or match[1] in sources:
-            raise ValueError("Each native DAG must use a distinct Python file under airflow/dags")
-        filename = match[1]
+        if not match:
+            raise ValueError("Each native DAG must use a valid Python path under airflow/dags")
+        source_path = match[1]
+        # Keep root DAG keys stable and use a path-derived ConfigMap key for nested DAGs.
+        filename = f"studio_nested_{digest(source_path.encode())}.py" if "/" in source_path else source_path
+        if filename in sources:
+            raise ValueError("Two native DAGs would use the same published filename")
         source = git("show", f"{snapshot['commit']}:{path}") if package is None else package[1].get(path, b"")
         if digest(source) != files.get(path) or digest(source) != dag_digests.get(dag_id):
             raise ValueError(f"Source digest changed for {path}")
