@@ -1,7 +1,8 @@
 """Synthetic Fineract-inspired workflow for the GKE release rehearsal."""
 
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from os import environ
+import re
 from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, uuid5
 
@@ -37,15 +38,18 @@ class Runner:
         ):
             raise AirflowFailException("Invalid lab service configuration")
 
-    def request(self, method, operation, payload=None):
+    def request_path(self, method, path, payload=None):
         try:
             return requests.request(
-                method, f"{self.url}/operations/{operation}",
+                method, f"{self.url}{path}",
                 json=payload, timeout=(3, 10), allow_redirects=False,
                 headers={"Authorization": f"Bearer {self.token}"},
             )
         except requests.RequestException:
             raise AirflowFailException(f"Lab service {method} outcome unavailable") from None
+
+    def request(self, method, operation, payload=None):
+        return self.request_path(method, f"/operations/{operation}", payload)
 
     def status(self, operation):
         response = self.request("GET", operation)
@@ -78,6 +82,48 @@ class Runner:
             raise AirflowFailException("Operation receipt does not match the requested step and business date")
 
 
+def snapshot_path(variable):
+    path = environ.get(variable, "")
+    if not re.fullmatch(r"(?:/[A-Za-z0-9_-]+)+", path):
+        raise AirflowFailException(f"{variable} must be an absolute service path")
+    return path
+
+
+def date_snapshot(runner):
+    response = runner.request_path("GET", snapshot_path("LAB_DFBM_SNAPSHOT_PATH"))
+    if response.status_code != 200:
+        raise AirflowFailException(f"Business-date lookup returned HTTP {response.status_code}")
+    try:
+        body = response.json()
+        version = body["version"]
+        value = body["bizDate"]
+        if type(version) is not int or version < 1 or date.fromisoformat(value).isoformat() != value:
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        raise AirflowFailException("Business-date service returned an invalid snapshot") from None
+    return version, value
+
+
+def start_date_change(runner, operation, business_date):
+    path = snapshot_path("LAB_DFBM_CHANGE_PATH")
+    baseline_version, baseline_date = date_snapshot(runner)
+    if business_date <= baseline_date:
+        raise AirflowFailException("The requested business date is already effective or is in the past")
+    planned = {"version": baseline_version + 1, "bizDate": business_date}
+    payload = {"eventId": operation, "snapshot": {**planned, "changedAt": datetime.now(timezone.utc).isoformat()}}
+    try:
+        response = runner.request_path("POST", path, payload)
+    except AirflowFailException:
+        raise AirflowFailException(
+            f"Business-date submission {operation} is unconfirmed. Reconcile version {planned['version']} before retrying."
+        ) from None
+    if response.status_code != 204:
+        raise AirflowFailException(
+            f"Business-date submission {operation} returned HTTP {response.status_code}. Reconcile before retrying."
+        )
+    return planned
+
+
 @task(retries=0)
 def get_business_date():
     value = get_current_context()["dag_run"].conf.get("business_date")
@@ -104,7 +150,14 @@ def read_release_input():
 def start_step(step, business_date):
     run = get_current_context()["dag_run"]
     operation = str(uuid5(NAMESPACE_URL, f"{run.dag_id}/{run.run_id}/{step}"))
-    Runner(step).start(operation, {"step": step, "business_date": business_date})
+    runner = Runner(step)
+    if step == "dfbm_fbs_biz_date":
+        protocol = environ.get("LAB_DFBM_PROTOCOL", "operations")
+        if protocol == "snapshot":
+            return start_date_change(runner, operation, business_date)
+        if protocol != "operations":
+            raise AirflowFailException("LAB_DFBM_PROTOCOL must be operations or snapshot")
+    runner.start(operation, {"step": step, "business_date": business_date})
     return operation
 
 
@@ -112,7 +165,15 @@ def step_finished(step, upstream_task, ti):
     operation = ti.xcom_pull(task_ids=upstream_task)
     if not operation:
         raise AirflowFailException("Start task did not provide an operation ID")
-    receipt = Runner(step).status(operation)
+    runner = Runner(step)
+    if step == "dfbm_fbs_biz_date" and isinstance(operation, dict):
+        version, biz_date = date_snapshot(runner)
+        if version < operation["version"]:
+            return False
+        if version == operation["version"] and biz_date == operation["bizDate"]:
+            return True
+        raise AirflowFailException("Effective business-date snapshot does not match the submitted version and date")
+    receipt = runner.status(operation)
     if receipt is None or receipt.get("status") in {"queued", "running"}:
         return False
     if receipt.get("status") == "success":

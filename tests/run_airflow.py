@@ -25,7 +25,7 @@ mock = module_from_spec(spec)
 spec.loader.exec_module(mock)
 
 STEPS = ("bdt_inc1", "dfbm_fbs_biz_date", "la_ecob", "la_unpa", "acc_rbal", "jrnl_agg")
-CASES = ("success", "failed", "reconciled", "retry")
+CASES = ("success", "failed", "reconciled", "retry", "snapshot")
 
 
 def run(case, stack):
@@ -36,13 +36,19 @@ def run(case, stack):
         "FINERACT": stack.enter_context(mock.server(
             ("127.0.0.1", 0), token, fail_step="la_ecob" if case == "failed" else None,
         )),
-        "DFBM": stack.enter_context(mock.server(
+    }
+    snapshot = None
+    if case == "snapshot":
+        from test_business_date_snapshot import fixture
+
+        snapshot = stack.enter_context(fixture(apply_on_post=True))
+    else:
+        hosts["DFBM"] = stack.enter_context(mock.server(
             ("127.0.0.1", 0), token,
             delayed_reply_step="dfbm_fbs_biz_date" if case == "reconciled" else None,
             drop_receipt_step="dfbm_fbs_biz_date" if case == "retry" else None,
             hide_first_lookup_step="dfbm_fbs_biz_date" if case == "retry" else None,
-        )),
-    }
+        ))
     for name, http in hosts.items():
         Thread(target=http.serve_forever, daemon=True).start()
         stack.callback(http.shutdown)
@@ -95,10 +101,18 @@ def run(case, stack):
     attempts = Counter()
     for host in hosts.values():
         attempts.update(host.post_attempts)
+    if snapshot is not None:
+        assert len(snapshot.posted) == 1
+        assert snapshot.snapshot["version"] == 9 and snapshot.snapshot["bizDate"] == "2026-01-02"
+        attempts["dfbm_fbs_biz_date"] = len(snapshot.posted)
+        receipt["effective_date_snapshot"] = {
+            key: snapshot.snapshot[key] for key in ("version", "bizDate")
+        }
     assert attempts == Counter(steps), attempts
-    assert sum(len(host.operations) for host in hosts.values()) == len(steps)
-    receipt.update(post_attempts=dict(attempts), delayed_post_replies=hosts["DFBM"].delayed_replies,
-                   hidden_receipt_lookups=hosts["DFBM"].reads_hidden,
+    assert sum(len(host.operations) for host in hosts.values()) + int(snapshot is not None) == len(steps)
+    dfbm = hosts.get("DFBM")
+    receipt.update(post_attempts=dict(attempts), delayed_post_replies=dfbm.delayed_replies if dfbm else 0,
+                   hidden_receipt_lookups=dfbm.reads_hidden if dfbm else 0,
                    candidate_commit=os.environ.get("LAB_COMMIT"), target=os.environ.get("LAB_TARGET"))
     print(json.dumps(receipt, sort_keys=True), flush=True)
 

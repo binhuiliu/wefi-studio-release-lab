@@ -15,6 +15,8 @@ The target DP Server reads an operator-managed profile from `STUDIO_RELEASE_SERV
 
 The lab Fineract mock accepts a read-only lookup of a reserved operation ID. Its authenticated response is 404 and the same lookup without credentials returns 401. Both are verified before an authenticated check passes. When the release has no credential binding, a target-managed probe identity can verify reachability. The cutover renderer preserves the dedicated `release-service-profiles` and `release-service-credentials` mounts across Git releases.
 
+The business-date step uses the lab operation protocol by default. To test a versioned business-date service, set `LAB_DFBM_PROTOCOL=snapshot` in the target worker and supply `LAB_DFBM_URL`, `LAB_DFBM_TOKEN`, `LAB_DFBM_SNAPSHOT_PATH`, and `LAB_DFBM_CHANGE_PATH` through environment-local configuration and Secret references. The lookup must return the current version and date. The change must accept the next version and return HTTP 204. Airflow waits for that exact version and date before allowing downstream tasks to run. If the submission outcome is uncertain, check the effective snapshot and the service event log before clearing or rerunning the task. The trigger has no automatic retry.
+
 Read-only Git credentials and target secrets are provisioned separately. Keep all real credentials and customer source files outside this repository.
 
 For GKE preflight, `python lab/render_kubernetes.py dev` renders only the
