@@ -1,6 +1,6 @@
 """Synthetic Fineract-inspired workflow for the GKE release rehearsal."""
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from os import environ
 import re
 from urllib.parse import urlsplit
@@ -16,26 +16,33 @@ from airflow.sensors.python import PythonSensor
 from airflow.utils.task_group import TaskGroup
 
 JOB_STEPS = ("bdt_inc1", "dfbm_fbs_biz_date", "la_ecob", "la_unpa", "acc_rbal", "jrnl_agg")
+DFBM_STEP = "dfbm_fbs_biz_date"
+
+
+def service_url(variable):
+    url = environ.get(variable, "").rstrip("/")
+    endpoint = urlsplit(url)
+    if (
+        endpoint.scheme not in {"http", "https"}
+        or not endpoint.hostname
+        or endpoint.username
+        or endpoint.password
+        or endpoint.path
+        or endpoint.query
+        or endpoint.fragment
+    ):
+        raise AirflowFailException(f"Invalid base URL in {variable}")
+    return url
 
 
 class Runner:
     """Client for the lab service contract. It never retries an uncertain POST."""
 
     def __init__(self, step):
-        service = "DFBM" if step == "dfbm_fbs_biz_date" else "FINERACT"
-        self.url = environ[f"LAB_{service}_URL"].rstrip("/")
-        self.token = environ[f"LAB_{service}_TOKEN"]
-        endpoint = urlsplit(self.url)
-        if (
-            endpoint.scheme not in {"http", "https"}
-            or not endpoint.hostname
-            or endpoint.username
-            or endpoint.password
-            or endpoint.path
-            or endpoint.query
-            or endpoint.fragment
-            or not self.token
-        ):
+        service = "DFBM" if step == DFBM_STEP else "FINERACT"
+        self.url = service_url(f"LAB_{service}_URL")
+        self.token = environ.get(f"LAB_{service}_TOKEN")
+        if not self.token:
             raise AirflowFailException("Invalid lab service configuration")
 
     def request_path(self, method, path, payload=None):
@@ -124,6 +131,105 @@ def start_date_change(runner, operation, business_date):
     return planned
 
 
+class FineractJobs:
+    """Use the standard Fineract batch job API with a target-local test identity."""
+
+    def __init__(self, step):
+        self.url = service_url("LAB_FINERACT_URL") + "/fineract-provider/api/v1"
+        self.path = "/jobs/short-name/" + step.upper()
+        self.advances_date = step == "bdt_inc1"
+        tenant = environ.get("LAB_FINERACT_TENANT", "")
+        username = environ.get("LAB_FINERACT_USERNAME")
+        password = environ.get("LAB_FINERACT_PASSWORD")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", tenant) or not username or not password:
+            raise AirflowFailException("Configure the Fineract tenant and test credentials")
+        self.headers = {"Fineract-Platform-TenantId": tenant}
+        auth = self.request("POST", "/authentication", payload={"username": username, "password": password})
+        key = auth.get("base64EncodedAuthenticationKey")
+        if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9+/=]+", key):
+            raise AirflowFailException("Fineract did not return a usable authentication key")
+        self.headers["Authorization"] = f"Basic {key}"
+
+    def request(self, method, path, *, payload=None, params=None, expected=(200,), read_json=True):
+        try:
+            response = requests.request(
+                method, self.url + path, headers=self.headers, json=payload, params=params,
+                allow_redirects=False, timeout=(3, 15),
+            )
+        except requests.RequestException:
+            raise AirflowFailException("Fineract request outcome unavailable") from None
+        if response.status_code not in expected:
+            raise AirflowFailException(f"Fineract returned HTTP {response.status_code}")
+        if not read_json:
+            return None
+        try:
+            result = response.json()
+            if isinstance(result, dict):
+                return result
+        except ValueError:
+            pass
+        raise AirflowFailException("Fineract returned an invalid receipt")
+
+    @staticmethod
+    def version(history):
+        value = history.get("version") if isinstance(history, dict) else None
+        if type(value) is int and value >= 1:
+            return value
+        if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,17}", value):
+            return int(value)
+        raise AirflowFailException("Fineract returned an invalid history version")
+
+    def effective_date(self):
+        value = self.request("GET", "/businessdate/BUSINESS_DATE").get("date")
+        try:
+            return date(*value) if isinstance(value, list) else date.fromisoformat(value)
+        except (TypeError, ValueError):
+            raise AirflowFailException("Fineract returned an invalid business date") from None
+
+    def start(self, business_date):
+        if self.advances_date and self.effective_date() + timedelta(days=1) != date.fromisoformat(business_date):
+            raise AirflowFailException("Fineract business date is outside the requested increment")
+        listing = self.request("GET", self.path + "/runhistory",
+                               params={"orderBy": "version", "sortOrder": "DESC", "limit": 1})
+        rows = listing.get("pageItems")
+        if not isinstance(rows, list) or len(rows) > 1:
+            raise AirflowFailException("Fineract returned an invalid history listing")
+        current = self.request("GET", self.path)
+        if current.get("currentlyRunning") is not False:
+            raise AirflowFailException("The Fineract job is already running or its state is unknown")
+        before = self.version(rows[0]) if rows else 0
+        last = current.get("lastRunHistory")
+        if (self.version(last) if last else 0) != before:
+            raise AirflowFailException("Fineract history changed before submission")
+        try:
+            self.request("POST", self.path, params={"command": "executeJob"}, payload={"jobParameters": []},
+                         expected=(200, 202), read_json=False)
+        except AirflowFailException:
+            raise AirflowFailException(
+                f"Fineract submission is unconfirmed. Reconcile history after version {before} before retrying."
+            ) from None
+        return {"version": before + 1, "bizDate": business_date}
+
+    def finished(self, submitted):
+        current = self.request("GET", self.path)
+        running = current.get("currentlyRunning")
+        history = current.get("lastRunHistory")
+        if type(running) is not bool:
+            raise AirflowFailException("Fineract returned an unknown job state")
+        if not history:
+            return False
+        version = self.version(history)
+        if version > submitted["version"]:
+            raise AirflowFailException("Fineract history contains a newer or concurrent run")
+        if running or version < submitted["version"] or not history.get("jobRunEndTime"):
+            return False
+        if str(history.get("status", "")).lower() not in {"success", "completed"}:
+            raise AirflowFailException("The Fineract job did not succeed")
+        if self.advances_date and self.effective_date().isoformat() != submitted["bizDate"]:
+            raise AirflowFailException("The Fineract day-end job did not reach the requested business date")
+        return True
+
+
 @task(retries=0)
 def get_business_date():
     value = get_current_context()["dag_run"].conf.get("business_date")
@@ -150,13 +256,14 @@ def read_release_input():
 def start_step(step, business_date):
     run = get_current_context()["dag_run"]
     operation = str(uuid5(NAMESPACE_URL, f"{run.dag_id}/{run.run_id}/{step}"))
+    protocol = environ.get("LAB_DFBM_PROTOCOL" if step == DFBM_STEP else "LAB_FINERACT_PROTOCOL", "operations")
+    if step == DFBM_STEP and protocol == "snapshot":
+        return start_date_change(Runner(step), operation, business_date)
+    if step != DFBM_STEP and protocol == "jobs":
+        return FineractJobs(step).start(business_date)
+    if protocol != "operations":
+        raise AirflowFailException("The selected service protocol is unknown")
     runner = Runner(step)
-    if step == "dfbm_fbs_biz_date":
-        protocol = environ.get("LAB_DFBM_PROTOCOL", "operations")
-        if protocol == "snapshot":
-            return start_date_change(runner, operation, business_date)
-        if protocol != "operations":
-            raise AirflowFailException("LAB_DFBM_PROTOCOL must be operations or snapshot")
     runner.start(operation, {"step": step, "business_date": business_date})
     return operation
 
@@ -165,8 +272,10 @@ def step_finished(step, upstream_task, ti):
     operation = ti.xcom_pull(task_ids=upstream_task)
     if not operation:
         raise AirflowFailException("Start task did not provide an operation ID")
+    if step != DFBM_STEP and isinstance(operation, dict):
+        return FineractJobs(step).finished(operation)
     runner = Runner(step)
-    if step == "dfbm_fbs_biz_date" and isinstance(operation, dict):
+    if step == DFBM_STEP and isinstance(operation, dict):
         version, biz_date = date_snapshot(runner)
         if version < operation["version"]:
             return False

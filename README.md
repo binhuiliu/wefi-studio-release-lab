@@ -17,6 +17,8 @@ The lab Fineract mock accepts a read-only lookup of a reserved operation ID. Its
 
 The business-date step uses the lab operation protocol by default. To test a versioned business-date service, set `LAB_DFBM_PROTOCOL=snapshot` in the target worker and supply `LAB_DFBM_URL`, `LAB_DFBM_TOKEN`, `LAB_DFBM_SNAPSHOT_PATH`, and `LAB_DFBM_CHANGE_PATH` through environment-local configuration and Secret references. The lookup must return the current version and date. The change must accept the next version and return HTTP 204. Airflow waits for that exact version and date before allowing downstream tasks to run. If the submission outcome is uncertain, check the effective snapshot and the service event log before clearing or rerunning the task. The trigger has no automatic retry.
 
+To use the Apache Fineract job API in a target worker, set `LAB_FINERACT_PROTOCOL=jobs` and supply the target-local `LAB_FINERACT_URL`, `LAB_FINERACT_TENANT`, `LAB_FINERACT_USERNAME`, and `LAB_FINERACT_PASSWORD`. The Fineract account needs to authenticate, read the business date and job history, and submit the named test jobs. Use a test window with no overlapping scheduler or manual runs for the same jobs. The day-end step checks that the current business date precedes the requested increment. Its sensor confirms the next successful job version and the requested date before the DFBM step can run. The remaining job sensors also require the exact next successful run. Reconcile job history before retrying an uncertain submission.
+
 Read-only Git credentials and target secrets are provisioned separately. Keep all real credentials and customer source files outside this repository.
 
 For GKE preflight, `python lab/render_kubernetes.py dev` renders only the

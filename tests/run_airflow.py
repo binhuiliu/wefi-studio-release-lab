@@ -32,17 +32,19 @@ def run(case, stack):
     if case not in CASES:
         raise ValueError(f"Expected one of {CASES}")
     token = "local-fixture"
-    hosts = {
-        "FINERACT": stack.enter_context(mock.server(
-            ("127.0.0.1", 0), token, fail_step="la_ecob" if case == "failed" else None,
-        )),
-    }
+    hosts = {}
+    fineract = None
     snapshot = None
     if case == "snapshot":
-        from test_business_date_snapshot import fixture
+        from test_business_date_snapshot import fixture as snapshot_service
+        from test_fineract_jobs import fixture as fineract_service
 
-        snapshot = stack.enter_context(fixture(apply_on_post=True))
+        fineract = stack.enter_context(fineract_service())
+        snapshot = stack.enter_context(snapshot_service(apply_on_post=True))
     else:
+        hosts["FINERACT"] = stack.enter_context(mock.server(
+            ("127.0.0.1", 0), token, fail_step="la_ecob" if case == "failed" else None,
+        ))
         hosts["DFBM"] = stack.enter_context(mock.server(
             ("127.0.0.1", 0), token,
             delayed_reply_step="dfbm_fbs_biz_date" if case == "reconciled" else None,
@@ -102,14 +104,20 @@ def run(case, stack):
     for host in hosts.values():
         attempts.update(host.post_attempts)
     if snapshot is not None:
+        assert fineract is not None
+        assert fineract.business_date == [2026, 1, 2]
+        assert all(row["version"] == 1 for row in fineract.history.values())
+        attempts.update(fineract.posted)
         assert len(snapshot.posted) == 1
         assert snapshot.snapshot["version"] == 9 and snapshot.snapshot["bizDate"] == "2026-01-02"
         attempts["dfbm_fbs_biz_date"] = len(snapshot.posted)
         receipt["effective_date_snapshot"] = {
             key: snapshot.snapshot[key] for key in ("version", "bizDate")
         }
+        receipt["fineract_day_end"] = {"date": "2026-01-02", "version": fineract.history["BDT_INC1"]["version"]}
     assert attempts == Counter(steps), attempts
-    assert sum(len(host.operations) for host in hosts.values()) + int(snapshot is not None) == len(steps)
+    if snapshot is None:
+        assert sum(len(host.operations) for host in hosts.values()) == len(steps)
     dfbm = hosts.get("DFBM")
     receipt.update(post_attempts=dict(attempts), delayed_post_replies=dfbm.delayed_replies if dfbm else 0,
                    hidden_receipt_lookups=dfbm.reads_hidden if dfbm else 0,
