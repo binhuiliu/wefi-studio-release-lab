@@ -1,0 +1,27 @@
+{
+  "asset_id": "studio-575029033327063040",
+  "description": "",
+  "format": 1,
+  "graph": [],
+  "kind": "advanced_pipeline",
+  "models": [],
+  "name": "Advanced Commit Only Smoke",
+  "nodes": [
+    {
+      "config": {
+        "source": {
+          "autocommit": false,
+          "data_source_name": "smoke_read",
+          "sql": "SELECT 1"
+        }
+      },
+      "latest_only": false,
+      "name": "Read-only release check",
+      "node_key": "smoke",
+      "operator": "SQLOperator",
+      "skip_downstream": false,
+      "skip_self": false
+    }
+  ],
+  "variables": []
+}
