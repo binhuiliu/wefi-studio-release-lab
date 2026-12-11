@@ -12,7 +12,7 @@
         "source": {
           "autocommit": false,
           "data_source_name": "smoke_read",
-          "sql": "SELECT 1"
+          "sql": "SELECT 1;"
         }
       },
       "latest_only": false,
