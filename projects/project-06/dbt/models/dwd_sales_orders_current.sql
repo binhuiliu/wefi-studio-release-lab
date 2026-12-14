@@ -9,5 +9,6 @@ WITH ranked AS (
 
 
     
+    
 SELECT order_id, status, amount, updated_at, ingest_batch_id, ingest_time
 FROM ranked WHERE rn = 1
