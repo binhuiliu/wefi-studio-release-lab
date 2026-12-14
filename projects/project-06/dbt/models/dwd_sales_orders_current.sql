@@ -7,5 +7,6 @@ WITH ranked AS (
   FROM {{ source('demo_ingest_20261022', 'ods_sales_orders') }}
 )
     
+    
 SELECT order_id, status, amount, updated_at, ingest_batch_id, ingest_time
 FROM ranked WHERE rn = 1
