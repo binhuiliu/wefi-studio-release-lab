@@ -14,3 +14,4 @@ with DAG(
     EmptyOperator(task_id="confirm_environment_ready")
 
 # This manual smoke check has no scheduled business runs.
+# Exercise the Studio approval queue without scheduling customer work.
