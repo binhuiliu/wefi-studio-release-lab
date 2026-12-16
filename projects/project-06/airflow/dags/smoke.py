@@ -12,3 +12,5 @@ with DAG(
     catchup=False,
 ) as dag:
     EmptyOperator(task_id="confirm_environment_ready")
+
+# This manual smoke check has no scheduled business runs.
