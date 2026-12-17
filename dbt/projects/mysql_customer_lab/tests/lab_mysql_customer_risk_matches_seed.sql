@@ -10,7 +10,14 @@ actual as (
     select customer_id, business_date, risk_level
     from {{ ref('lab_mysql_customer_risk') }}
 ),
+-- Preserve the fixed migration checks and validate later batches against the ingested ODS.
+ods as (
+    select customer_id, business_date, upper(risk_level) as risk_level
+    from {{ source('ods', 'lab_mysql_customer') }}
+),
 expected_days as (
+    select business_date from ods
+    union
     select business_date from actual
     union
     select date '2026-12-07'
@@ -31,6 +38,10 @@ expected as (
        and seed.business_date = legacy.business_date
        and legacy.business_date = date '2026-12-06'
        and legacy.risk_level is null
+    union all
+    select customer_id, business_date, risk_level
+    from ods
+    where business_date > date '2026-12-07'
 ),
 unexpected as (
     select * from actual
@@ -44,5 +55,11 @@ missing as (
 )
 select 1 as data_mismatch
 where not exists (select 1 from actual)
+   or not exists (select 1 from ods)
+   or exists (
+       select 1 from ods
+       group by customer_id, business_date
+       having count(*) > 1
+   )
    or exists (select 1 from missing)
    or exists (select 1 from unexpected)
