@@ -11,7 +11,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from manifest import canonical, digest, preflight
-from target_bundle import build_bundle, execution_namespace, receipt_id
+from target_bundle import SOURCE_PATH, build_bundle, execution_namespace, receipt_id
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -99,7 +99,7 @@ def read_target_package(payload, sha256, release, *, git_snapshot=False):
 def verified_dag_paths(manifest, dag_sources):
     paths = {
         checksum: path for path, checksum in manifest["files"].items()
-        if re.fullmatch(r"airflow/dags/[^/]+\.py", path)
+        if SOURCE_PATH.fullmatch(path)
     }
     if set(paths) != set(dag_sources.values()) or len(paths) != len(dag_sources):
         raise ValueError("Stored DAG sources differ from the approved release plan")

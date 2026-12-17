@@ -15,7 +15,7 @@ import zipfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
 from manifest import canonical, digest, manifest
 from target_bundle import build_bundle, prepare_resource_binding
-from studio_target import approved_resources, prepare
+from studio_target import approved_resources, prepare, verified_dag_paths
 
 
 class TargetBundleTests(TestCase):
@@ -212,6 +212,30 @@ class TargetBundleTests(TestCase):
         promotion = {key: verified[key] for key in ("tag", "commit", "manifest_sha256", "dependency_sha256", "env_id")}
         promotion.update(approval_id=str(uuid4()), prod_source_id=verified["id"])
         return expected, configuration, verified, promotion
+
+    def test_nested_dags_preserve_git_paths_and_get_distinct_mount_keys(self):
+        original = self.dag_file
+        self.dag_file = original.parent / "风控" / original.name
+        self.dag_file.parent.mkdir()
+        original.rename(self.dag_file)
+        sibling = original.parent / "产品" / original.name
+        sibling.parent.mkdir()
+        sibling.write_text('DAG(dag_id="native.b")\n')
+        self.checkpoint("release-nested")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        expected, config, verified, _ = self.fixture("uat", "release-nested")
+        manifest_data = json.loads(expected.read_bytes())
+        verified["dag_source_sha256"]["native.b"] = manifest_data["files"][str(sibling)]
+        verified["dags"] = verified_dag_paths(manifest_data, verified["dag_source_sha256"])
+        self.assertEqual(verified["dags"], {str(self.dag_file): "native.a", str(sibling): "native.b"})
+        policies = {**self.policies, "native.b": self.policies["native.a"]}
+        bundle = build_bundle("uat", "release-nested", expected, config, verified, policies, self.values)
+        names = bundle["values_overrides"]["orchestration"]["dagFiles"]
+        self.assertEqual(len(set(names)), 2)
+        self.assertTrue(all(name.startswith("studio_nested_") and "/" not in name for name in names))
+        catalog = json.loads(bundle["configmaps"]["items"][0]["data"]["catalog.json"])
+        self.assertEqual(catalog["native.a"]["filename"], f"studio_nested_{digest('风控/a.py'.encode())}.py")
+        self.assertEqual(catalog["native.b"]["filename"], f"studio_nested_{digest('产品/a.py'.encode())}.py")
 
     def test_rollback_to_prior_tag_reuses_the_same_immutable_bundle(self):
         inputs = self.fixture("uat", "release-first")
