@@ -1,0 +1,69 @@
+{
+  "asset_id": "studio-557624125943758848",
+  "description": "按业务键＋批次号保留采集版本；不是日志CDC",
+  "format": 1,
+  "graph": [],
+  "kind": "advanced_pipeline",
+  "models": [],
+  "name": "客户：按批次保留全量快照",
+  "nodes": [
+    {
+      "config": {
+        "source": {
+          "dump": {
+            "config": {
+              "data_source_name": "source_postgres",
+              "max_rows": 1000,
+              "sql": "SELECT customer_id,segment,updated_at, '{{ ingest_batch_id }}' AS ingest_batch_id, CAST('{{ ingest_time }}' AS TIMESTAMP) AS ingest_time FROM public.guide_customers_20261022"
+            },
+            "name": "IcebergDBAPIDumpTask"
+          },
+          "load": {
+            "config": {
+              "allow_empty": false,
+              "batch_size": 100,
+              "columns": [
+                {
+                  "name": "customer_id",
+                  "type": "BIGINT"
+                },
+                {
+                  "name": "segment",
+                  "type": "STRING"
+                },
+                {
+                  "name": "updated_at",
+                  "type": "TIMESTAMP"
+                },
+                {
+                  "name": "ingest_batch_id",
+                  "type": "STRING"
+                },
+                {
+                  "name": "ingest_time",
+                  "type": "TIMESTAMP"
+                }
+              ],
+              "data_source_name": "lakehouse",
+              "mode": "MERGE",
+              "partition_columns": [],
+              "primary_keys": [
+                "customer_id",
+                "ingest_batch_id"
+              ],
+              "table": "ods_crm_customers"
+            },
+            "name": "IcebergLoadTask"
+          }
+        }
+      },
+      "latest_only": false,
+      "name": "客户：按批次保留全量快照",
+      "node_key": "ingest_postgres",
+      "operator": "TransferOperator",
+      "skip_downstream": false,
+      "skip_self": false
+    }
+  ],
+  "variables": []
+}

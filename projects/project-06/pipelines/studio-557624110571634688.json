@@ -1,0 +1,73 @@
+{
+  "asset_id": "studio-557624110571634688",
+  "description": "按业务键＋批次号保留采集版本；不是日志CDC",
+  "format": 1,
+  "graph": [],
+  "kind": "advanced_pipeline",
+  "models": [],
+  "name": "订单：全量初始化与窗口增量",
+  "nodes": [
+    {
+      "config": {
+        "source": {
+          "dump": {
+            "config": {
+              "data_source_name": "source_mysql",
+              "max_rows": 1000,
+              "sql": "SELECT order_id,status,amount,updated_at, '{{ ingest_batch_id }}' AS ingest_batch_id, CAST('{{ ingest_time }}' AS DATETIME) AS ingest_time FROM risk_source.guide_orders_20261022 WHERE updated_at >= '{{ window_start }}' AND updated_at < '{{ window_end }}'"
+            },
+            "name": "IcebergDBAPIDumpTask"
+          },
+          "load": {
+            "config": {
+              "allow_empty": false,
+              "batch_size": 100,
+              "columns": [
+                {
+                  "name": "order_id",
+                  "type": "BIGINT"
+                },
+                {
+                  "name": "status",
+                  "type": "STRING"
+                },
+                {
+                  "name": "amount",
+                  "type": "DECIMAL(18,2)"
+                },
+                {
+                  "name": "updated_at",
+                  "type": "TIMESTAMP"
+                },
+                {
+                  "name": "ingest_batch_id",
+                  "type": "STRING"
+                },
+                {
+                  "name": "ingest_time",
+                  "type": "TIMESTAMP"
+                }
+              ],
+              "data_source_name": "lakehouse",
+              "mode": "MERGE",
+              "partition_columns": [],
+              "primary_keys": [
+                "order_id",
+                "ingest_batch_id"
+              ],
+              "table": "ods_sales_orders"
+            },
+            "name": "IcebergLoadTask"
+          }
+        }
+      },
+      "latest_only": false,
+      "name": "订单：全量初始化与窗口增量",
+      "node_key": "ingest_mysql",
+      "operator": "TransferOperator",
+      "skip_downstream": false,
+      "skip_self": false
+    }
+  ],
+  "variables": []
+}
